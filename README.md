@@ -57,7 +57,7 @@
 
 如果这个项目对你有用，欢迎请我喝杯咖啡，支持我继续维护：
 
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%E8%BF%99%E4%B8%AA%E9%A1%B9%E7%9B%AE-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bakaku)
+[![爱发电](https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E5%BE%AE%E4%BF%A1%20/%20%E6%94%AF%E4%BB%98%E5%AE%9D-946CE6)](https://afdian.com/a/bakaku) [![Ko-fi](https://img.shields.io/badge/Ko--fi-%E4%BF%A1%E7%94%A8%E5%8D%A1%20/%20PayPal-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bakaku)
 
 给仓库点个 ⭐ 也是很大的鼓励。
 
@@ -90,6 +90,6 @@ It runs entirely on one Cloudflare Worker plus a D1 database, within the free ti
 
 **Disclaimer:** not affiliated with ESPN or any league or club. Data comes from ESPN's unofficial public API, which may change or stop at any time. For learning and personal use only; if you deploy a copy, you are responsible for complying with ESPN's terms and local law. Probabilities and ratings are statistical estimates, not betting advice.
 
-Support: [ko-fi.com/bakaku](https://ko-fi.com/bakaku)
+Support: [Ko-fi](https://ko-fi.com/bakaku) · [Afdian 爱发电](https://afdian.com/a/bakaku)
 
 License: [MIT](LICENSE)
