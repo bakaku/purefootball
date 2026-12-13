@@ -1,10 +1,12 @@
 # 纯净球讯 Pure Football
 
+[English](README.en.md) · **中文**
+
 一个**没有广告**的足球数据手机网页：赛前看对位和预测，赛后看数据和复盘。覆盖英超、西甲、德甲、意甲、法甲，以及欧冠、欧联、欧协联。中英双语。
 
 整个应用只是一个 Cloudflare Worker 加一个 D1 数据库，免费额度就够用，不需要服务器。
 
-[English](#english) · [功能介绍（带截图）](docs/FEATURES.md) · [部署说明](docs/DEPLOY.md)
+[功能介绍（带截图）](docs/FEATURES.md) · [部署说明](docs/DEPLOY.md)
 
 ![纯净球讯截图](docs/images/hero.jpg)
 
@@ -72,24 +74,3 @@
 
 [MIT](LICENSE)
 
----
-
-## English
-
-**Pure Football** is an ad-free, mobile-first football stats web app covering the Premier League, LaLiga, Bundesliga, Serie A, Ligue 1, and the Champions League, Europa League and Conference League. Chinese and English UI.
-
-It runs entirely on one Cloudflare Worker plus a D1 database, within the free tier.
-
-**Features:** fixtures, results, tables and knockout brackets; match pages with events, line-ups, team stats, xG timeline, player match ratings, player role analysis, tactical match-up and pre/post-match news; team strength ratings (Poisson model on goals + xG, walk-forward backtested) with a breakdown of why points differ from the rating, strength trend, remaining schedule difficulty, team style and season tactics with before/after comparison; UEFA league-phase qualification odds; player leaderboards (per-90), rating cards, percentile radars, similar players and comparison; a prediction record against bookmaker closing odds; followed teams with a calendar (.ics) subscription.
-
-**Screenshots:** see [docs/FEATURES.md](docs/FEATURES.md) (in Chinese, with an English UI example at the end).
-
-**Deploy:** create a D1 database, create a Worker, paste `dist/worker.js`, bind the database as `DB`, add a cron trigger `* * * * *`. Optional: detailed player stats and xG are fetched by a GitHub Actions job (`fill/`) because ESPN's core API blocks Cloudflare. Full steps (in Chinese): [docs/DEPLOY.md](docs/DEPLOY.md). Configuration: secret `FILL_KEY`, optional secret `GH_DISPATCH_TOKEN` and variable `GH_FILL_REPO`.
-
-**Develop:** edit files in `src/`, run `node build.mjs` (Node 18+, no dependencies) to produce `dist/worker.js`.
-
-**Disclaimer:** not affiliated with ESPN or any league or club. Data comes from ESPN's unofficial public API, which may change or stop at any time. For learning and personal use only; if you deploy a copy, you are responsible for complying with ESPN's terms and local law. Probabilities and ratings are statistical estimates, not betting advice.
-
-Support: [Ko-fi](https://ko-fi.com/bakaku) · [Afdian 爱发电](https://afdian.com/a/bakaku)
-
-License: [MIT](LICENSE)

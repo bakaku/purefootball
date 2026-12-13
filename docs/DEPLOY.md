@@ -1,5 +1,7 @@
 # 部署说明
 
+[English](DEPLOY.en.md) · **中文**
+
 不需要会写代码，全程在网页上操作，大约 15 分钟。全部用免费额度。
 
 你需要：一个 [Cloudflare](https://dash.cloudflare.com/sign-up) 账号（免费）。想要球员详细数据和 xG 的话，还需要一个 GitHub 账号（第 4 步）。
