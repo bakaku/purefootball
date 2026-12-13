@@ -57,7 +57,7 @@
 
 如果这个项目对你有用，欢迎请我喝杯咖啡，支持我继续维护：
 
-[![爱发电](https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E5%BE%AE%E4%BF%A1%20/%20%E6%94%AF%E4%BB%98%E5%AE%9D-946CE6)](https://afdian.com/a/bakaku) [![Ko-fi](https://img.shields.io/badge/Ko--fi-%E4%BF%A1%E7%94%A8%E5%8D%A1%20/%20PayPal-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bakaku)
+[![爱发电](https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E5%BE%AE%E4%BF%A1%20%2F%20%E6%94%AF%E4%BB%98%E5%AE%9D-946CE6)](https://afdian.com/a/bakaku) [![Ko-fi](https://img.shields.io/badge/Ko--fi-%E4%BF%A1%E7%94%A8%E5%8D%A1%20%2F%20PayPal-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bakaku)
 
 给仓库点个 ⭐ 也是很大的鼓励。
 
