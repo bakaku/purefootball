@@ -4,9 +4,13 @@
 
 整个应用只是一个 Cloudflare Worker 加一个 D1 数据库，免费额度就够用，不需要服务器。
 
-[English](#english) · [部署说明](docs/DEPLOY.md)
+[English](#english) · [功能介绍（带截图）](docs/FEATURES.md) · [部署说明](docs/DEPLOY.md)
+
+![纯净球讯截图](docs/images/hero.jpg)
 
 ## 功能
+
+每个功能的截图和说明见 **[功能介绍](docs/FEATURES.md)**。
 
 **比赛**
 - 赛程、比分、积分榜、欧战淘汰赛对阵图
@@ -58,6 +62,7 @@
 - 本项目与 ESPN 以及任何联赛、俱乐部**没有任何关系**。数据来自 ESPN 的非官方公开接口，接口随时可能变化或停止服务，数据的准确性和可用性没有保证。
 - 本项目**仅供学习和个人使用**。如果你部署自己的副本，请自行确认使用这些数据符合 ESPN 的服务条款和当地法律，责任由部署者自行承担。
 - 模型给出的概率和评分只是统计估计，不构成任何投注建议。
+- 截图中的球队队徽和名称归各俱乐部所有。
 
 ## 许可证
 
@@ -72,6 +77,8 @@
 It runs entirely on one Cloudflare Worker plus a D1 database, within the free tier.
 
 **Features:** fixtures, results, tables and knockout brackets; match pages with events, line-ups, team stats, xG timeline, player match ratings, player role analysis, tactical match-up and pre/post-match news; team strength ratings (Poisson model on goals + xG, walk-forward backtested) with a breakdown of why points differ from the rating, strength trend, remaining schedule difficulty, team style and season tactics with before/after comparison; UEFA league-phase qualification odds; player leaderboards (per-90), rating cards, percentile radars, similar players and comparison; a prediction record against bookmaker closing odds; followed teams with a calendar (.ics) subscription.
+
+**Screenshots:** see [docs/FEATURES.md](docs/FEATURES.md) (in Chinese, with an English UI example at the end).
 
 **Deploy:** create a D1 database, create a Worker, paste `dist/worker.js`, bind the database as `DB`, add a cron trigger `* * * * *`. Optional: detailed player stats and xG are fetched by a GitHub Actions job (`fill/`) because ESPN's core API blocks Cloudflare. Full steps (in Chinese): [docs/DEPLOY.md](docs/DEPLOY.md). Configuration: secret `FILL_KEY`, optional secret `GH_DISPATCH_TOKEN` and variable `GH_FILL_REPO`.
 
