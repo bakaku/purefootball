@@ -57,7 +57,7 @@
 
 如果这个项目对你有用，欢迎请我喝杯咖啡，支持我继续维护：
 
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-支持这个项目-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bakaku)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%E8%BF%99%E4%B8%AA%E9%A1%B9%E7%9B%AE-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bakaku)
 
 给仓库点个 ⭐ 也是很大的鼓励。
 
