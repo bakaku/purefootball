@@ -55,7 +55,11 @@
 
 ## 支持这个项目
 
-<!-- DONATE -->
+如果这个项目对你有用，欢迎请我喝杯咖啡，支持我继续维护：
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-支持这个项目-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bakaku)
+
+给仓库点个 ⭐ 也是很大的鼓励。
 
 ## 免责声明
 
@@ -85,5 +89,7 @@ It runs entirely on one Cloudflare Worker plus a D1 database, within the free ti
 **Develop:** edit files in `src/`, run `node build.mjs` (Node 18+, no dependencies) to produce `dist/worker.js`.
 
 **Disclaimer:** not affiliated with ESPN or any league or club. Data comes from ESPN's unofficial public API, which may change or stop at any time. For learning and personal use only; if you deploy a copy, you are responsible for complying with ESPN's terms and local law. Probabilities and ratings are statistical estimates, not betting advice.
+
+Support: [ko-fi.com/bakaku](https://ko-fi.com/bakaku)
 
 License: [MIT](LICENSE)
