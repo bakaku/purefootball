@@ -1,0 +1,2329 @@
+// 纯净球讯 Pure Football · Cloudflare Worker. Data: ESPN public site API (unofficial). Storage: D1 (binding "DB"). MIT License.
+// Built from src/ by build.mjs — edit the files in src/, not dist/worker.js.
+// Cron: every minute. Routes: "/" app, "/api/*" JSON.
+const ESPN = 'https://site.api.espn.com/apis/site/v2/sports/soccer/';
+const ESPN2 = 'https://site.api.espn.com/apis/v2/sports/soccer/';
+const LEAGUES = [
+  ['eng.1', '英超', 0], ['esp.1', '西甲', 0], ['ger.1', '德甲', 0], ['ita.1', '意甲', 0], ['fra.1', '法甲', 0],
+  ['uefa.champions', '欧冠', 1], ['uefa.europa', '欧联', 1], ['uefa.europa.conf', '欧协联', 1],
+];
+const LKEYS = new Set(LEAGUES.map(l => l[0]));
+const MIN = 60e3, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const MONTH_JOBS_PER_TICK = 3, DETAILS_PER_TICK = 2;
+// finished matches whose details keep failing: wait 10m, 20m, 40m ... (max 1 day), give up after MAX_DETAIL_FAILS
+const MAX_DETAIL_FAILS = 8;
+const PLAYERS_TTL = 10 * MIN;
+const retryWait = fails => Math.min(DAY, 10 * MIN * 2 ** Math.max(0, (fails || 0) - 1));
+
+const SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY, league TEXT, season INT, stage TEXT, kickoff TEXT, state TEXT, status TEXT, completed INT, home_id TEXT, home_name TEXT, home_abbr TEXT, away_id TEXT, away_name TEXT, away_abbr TEXT, home_score INT, away_score INT, home_so INT, away_so INT, leg INT, note TEXT, venue TEXT, detail_state TEXT, detail_try INT DEFAULT 0, detail TEXT, detail_fails INT DEFAULT 0)',
+  'CREATE INDEX IF NOT EXISTS m_lk ON matches(league, kickoff)',
+  'CREATE INDEX IF NOT EXISTS m_k ON matches(kickoff)',
+  'CREATE TABLE IF NOT EXISTS pstats(match_id TEXT, player_id TEXT, team_id TEXT, tname TEXT, league TEXT, kickoff TEXT, name TEXT, pos TEXT, starter INT, mins INT, goals INT, assists INT, shots INT, sot INT, yc INT, rc INT, fc INT, fs INT, saves INT, conc INT, og INT, offs INT, PRIMARY KEY(match_id, player_id))',
+  'CREATE INDEX IF NOT EXISTS p_pk ON pstats(player_id, kickoff)',
+  'CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT, t INT)',
+  'CREATE TABLE IF NOT EXISTS px(player_id TEXT, match_id TEXT, season INT, team_id TEXT, kickoff TEXT, pos TEXT, mins INT, xg REAL, xa REAL, kp INT, bcc INT, pas INT, pasa INT, ft3 INT, tk INT, tkw INT, itc INT, rec INT, clr INT, blk INT, dw INT, dl INT, aw INT, al INT, tch INT, drb INT, drt INT, tov INT, prog INT, gp REAL, PRIMARY KEY(player_id, match_id)) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS pold(player_id TEXT, match_id TEXT, season INT, league TEXT, team_id TEXT, kickoff TEXT, pos TEXT, starter INT, mins INT, goals INT, assists INT, shots INT, sot INT, saves INT, conc INT, PRIMARY KEY(player_id, match_id)) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS jobs(k TEXT PRIMARY KEY, due INT)',
+  'CREATE INDEX IF NOT EXISTS j_due ON jobs(due)',
+  'CREATE INDEX IF NOT EXISTS m_home ON matches(home_id, kickoff)',
+  'CREATE INDEX IF NOT EXISTS m_away ON matches(away_id, kickoff)',
+  'CREATE INDEX IF NOT EXISTS p_team ON pstats(team_id, kickoff)',
+  "CREATE INDEX IF NOT EXISTS m_pend ON matches(kickoff) WHERE detail_state IS NULL OR detail_state='lineup'",
+  // the strength model's win/draw chances as they stood before kickoff (refreshed hourly until the match starts)
+  'CREATE TABLE IF NOT EXISTS pred(match_id TEXT PRIMARY KEY, league TEXT, pw REAL, pd REAL, t INT)',
+];
+let ready = false;
+async function init(env) {
+  if (ready) return;
+  await env.DB.exec(SCHEMA.join(';\n') + ';');
+  // older databases: add the failure counter once (errors with "duplicate column" after that)
+  try { await env.DB.prepare('ALTER TABLE matches ADD COLUMN detail_fails INT DEFAULT 0').run(); } catch (e) { }
+  // detailed player stats: ext NULL = to fetch, 1 = stored, 2 = none available, 3 = gave up
+  for (const c of ['ext INT', 'ext_try INT', 'ext_fail INT']) { try { await env.DB.prepare('ALTER TABLE matches ADD COLUMN ' + c).run(); } catch (e) { } }
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS m_ext ON matches(kickoff) WHERE ext IS NULL AND detail_state='final'").run();
+  // team xG from ESPN team statistics: xgst NULL = to fetch, 1 = stored, 2 = none available, 3 = gave up
+  for (const c of ['hxg REAL', 'axg REAL', 'hxsp REAL', 'axsp REAL', 'hxot REAL', 'axot REAL', 'xgst INT', 'xgfail INT']) { try { await env.DB.prepare('ALTER TABLE matches ADD COLUMN ' + c).run(); } catch (e) { } }
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS m_xg ON matches(kickoff) WHERE xgst IS NULL AND completed=1').run();
+  // v20: dv = summary re-read for shots/odds/style (NULL to do, 2 done, 1 not final, 0 failed); oh/od/oa = closing odds; sty = team style numbers
+  for (const c of ['dv INT', 'oh REAL', 'od REAL', 'oa REAL', 'sty TEXT']) { try { await env.DB.prepare('ALTER TABLE matches ADD COLUMN ' + c).run(); } catch (e) { } }
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS m_dv ON matches(kickoff) WHERE dv IS NULL AND detail_state='final'").run();
+  // v21 role check: box touches / entries per player and per team; xv / tv = refilled with the new keys (NULL to do, 1 done, 2 none, 0 failed); nws = news archived
+  for (const c of ['tib INT', 'pae INT', 'f3e INT', 'bcm INT', 'pwa INT', 'pwm INT', 'pwd INT']) { try { await env.DB.prepare('ALTER TABLE px ADD COLUMN ' + c).run(); } catch (e) { } }
+  for (const c of ['hppda REAL', 'appda REAL', 'hpwa INT', 'apwa INT', 'hsib INT', 'asib INT', 'htib INT', 'atib INT', 'hpae INT', 'apae INT', 'htch INT', 'atch INT', 'xv INT', 'tv INT', 'nws INT']) { try { await env.DB.prepare('ALTER TABLE matches ADD COLUMN ' + c).run(); } catch (e) { } }
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS m_xv ON matches(kickoff) WHERE ext=1 AND xv IS NULL").run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS m_tv ON matches(kickoff) WHERE xgst=1 AND tv IS NULL").run();
+  ready = true;
+}
+
+// ---------- helpers ----------
+const iso = d => new Date(d).toISOString();
+const int = v => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
+function lit(v) {
+  if (v === null || v === undefined) return 'NULL';
+  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';
+  if (typeof v === 'boolean') return v ? '1' : '0';
+  return "'" + String(v).replace(/'/g, "''") + "'";
+}
+function curSeason(d = new Date()) { return d.getUTCMonth() >= 6 ? d.getUTCFullYear() : d.getUTCFullYear() - 1; }
+function seasonMonths(s) {
+  const r = [];
+  for (let i = 0; i < 12; i++) { const m = (6 + i) % 12, y = s + Math.floor((6 + i) / 12); r.push(y + String(m + 1).padStart(2, '0')); }
+  return r; // Jul..Jun
+}
+const ymNow = (t = Date.now()) => { const d = new Date(t); return d.getUTCFullYear() * 100 + d.getUTCMonth() + 1; };
+const ymIndex = ym => Math.floor(ym / 100) * 12 + (ym % 100) - 1;
+async function espn(url) {
+  const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (pure-football personal app)', Accept: 'application/json' }, cf: { cacheTtl: 60 } });
+  if (!r.ok) throw new Error('ESPN ' + r.status + ' ' + url);
+  return r.json();
+}
+// ESPN's core API answered 403 to the worker while browsers got 200: try a few header variants once per tick,
+// keep the one that works (kv core:hdr), and stop early if none does so a blocked tick doesn't waste its subrequests
+const BUA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const WEBH = { 'User-Agent': BUA, Accept: 'application/json, text/plain, */*', 'Accept-Language': 'en-US,en;q=0.9', Referer: 'https://www.espn.com/', Origin: 'https://www.espn.com' };
+const CORE_VARS = [
+  u => [u, { headers: { 'User-Agent': BUA, Accept: 'application/json' } }],
+  u => [u, { headers: WEBH }],
+  u => [u, {}],
+  u => [u.replace('https://', 'http://'), { headers: WEBH }],
+  u => [u + (u.includes('?') ? '&' : '?') + 'lang=en&region=us', { headers: WEBH }],
+];
+const CORE_MAX = 44;
+let coreVar = null, coreBlocked = false, coreScan = null, coreN = 0;
+function coreReset() { coreVar = null; coreBlocked = false; coreScan = null; coreN = 0; }
+async function coreFetch(v, url) {
+  if (coreN >= CORE_MAX) throw new Error('core request budget used up');
+  coreN++;
+  const [u, o] = CORE_VARS[v](url);
+  return fetch(u, o);
+}
+async function scanCore(env, url, bad) {
+  const res = {};
+  res[bad] = 403;
+  for (let i = 0; i < CORE_VARS.length; i++) {
+    if (i === bad) continue;
+    try { const r = await coreFetch(i, url); res[i] = r.status; if (r.ok) { coreVar = i; await kvSet(env, 'core:hdr', { v: i, at: Date.now(), res }); return; } }
+    catch (e) { res[i] = String(e && e.message || e).slice(0, 60); }
+  }
+  coreBlocked = true;
+  await kvSet(env, 'core:hdr', { v: null, blocked: true, at: Date.now(), res });
+}
+async function espnCore(env, url) {
+  if (coreVar == null) { const k = await kvGet(env, 'core:hdr'); coreVar = (k && k.v != null && CORE_VARS[k.v]) ? k.v : 0; }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (coreBlocked) throw new Error('ESPN core 403 with every header variant');
+    const v = coreVar;
+    const r = await coreFetch(v, url);
+    if (r.ok) return r.json();
+    if (r.status !== 403) throw new Error('ESPN ' + r.status + ' ' + url);
+    if (v !== coreVar) continue; // another call already switched variant
+    coreScan ??= scanCore(env, url, v);
+    await coreScan;
+  }
+  throw new Error('ESPN core 403 ' + url);
+}
+async function kvGet(env, k, ttl) {
+  const r = await env.DB.prepare('SELECT v, t FROM kv WHERE k=?').bind(k).first();
+  if (!r) return null;
+  if (ttl && Date.now() - r.t > ttl) return null;
+  return JSON.parse(r.v);
+}
+async function kvSet(env, k, v) {
+  await env.DB.prepare('INSERT INTO kv(k,v,t) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, t=excluded.t').bind(k, JSON.stringify(v), Date.now()).run();
+}
+
+// ---------- scoreboard -> matches ----------
+const MCOLS = ['id', 'league', 'season', 'stage', 'kickoff', 'state', 'status', 'completed', 'home_id', 'home_name', 'home_abbr', 'away_id', 'away_name', 'away_abbr', 'home_score', 'away_score', 'home_so', 'away_so', 'leg', 'note', 'venue'];
+function eventRow(league, e) {
+  const c = (e.competitions || [])[0] || {};
+  const cs = c.competitors || [];
+  const h = cs.find(x => x.homeAway === 'home') || cs[0], a = cs.find(x => x.homeAway === 'away') || cs[1];
+  if (!h || !a) return null;
+  const st = (e.status || c.status || {}).type || {};
+  const pre = st.state === 'pre';
+  return {
+    id: String(e.id), league, season: e.season?.year ?? null, stage: e.season?.slug || '', kickoff: iso(e.date),
+    state: st.state || '', status: st.shortDetail || st.detail || '', completed: st.completed ? 1 : 0,
+    home_id: String(h.team?.id), home_name: h.team?.displayName || h.team?.name, home_abbr: h.team?.abbreviation || '',
+    away_id: String(a.team?.id), away_name: a.team?.displayName || a.team?.name, away_abbr: a.team?.abbreviation || '',
+    home_score: pre ? null : int(h.score), away_score: pre ? null : int(a.score),
+    home_so: int(h.shootoutScore), away_so: int(a.shootoutScore),
+    leg: c.leg?.value ?? null, note: (c.notes || []).map(n => n.headline).filter(Boolean).join(' · '),
+    venue: c.venue?.fullName || '',
+  };
+}
+function upsertMatchesSQL(rows) {
+  if (!rows.length) return null;
+  const vals = rows.map(r => '(' + MCOLS.map(c => lit(r[c])).join(',') + ')').join(',\n');
+  const upd = MCOLS.filter(c => c !== 'id').map(c => c + '=excluded.' + c).join(', ');
+  return 'INSERT INTO matches(' + MCOLS.join(',') + ') VALUES ' + vals + ' ON CONFLICT(id) DO UPDATE SET ' + upd;
+}
+async function importMonth(env, league, ym) {
+  const j = await espn(ESPN + league + '/scoreboard?dates=' + ym + '&limit=500');
+  let rows = (j.events || []).map(e => eventRow(league, e)).filter(Boolean);
+  if (rows.length) {
+    // only write rows that changed (D1 free plan counts rows written)
+    const ex = await env.DB.prepare('SELECT ' + MCOLS.join(',') + ' FROM matches WHERE id IN (' + rows.map(r => lit(r.id)).join(',') + ')').all();
+    const old = {}; for (const r of ex.results || []) old[r.id] = MCOLS.map(c => r[c] ?? null).join('|');
+    rows = rows.filter(r => old[r.id] !== MCOLS.map(c => r[c] ?? null).join('|'));
+  }
+  const sql = upsertMatchesSQL(rows);
+  if (sql) await env.DB.prepare(sql).run();
+  return rows.length;
+}
+
+// ---------- summary -> detail + player rows ----------
+const minute = s => { const n = parseInt(String(s || ''), 10); return Number.isFinite(n) ? n : null; };
+const STATMAP = { totalGoals: 'goals', goalAssists: 'assists', totalShots: 'shots', shotsOnTarget: 'sot', yellowCards: 'yc', redCards: 'rc', foulsCommitted: 'fc', foulsSuffered: 'fs', saves: 'saves', goalsConceded: 'conc', ownGoals: 'og', offsides: 'offs' };
+function parseSummary(s) {
+  const comp = s.header?.competitions?.[0] || {};
+  const st = comp.status?.type || {};
+  const full = /AET|PEN|EXTRA/i.test(st.name || '') ? 120 : 90;
+  const reds = {};
+  for (const k of s.keyEvents || []) if (/red card/i.test(k.type?.text || '')) for (const p of k.participants || []) reds[p.athlete?.id] = minute(k.clock?.displayValue);
+  const teams = {};
+  for (const r of s.rosters || []) {
+    const players = (r.roster || []).map(p => {
+      const S = {}; for (const x of p.stats || []) if (STATMAP[x.name]) S[STATMAP[x.name]] = Number(x.value) || 0;
+      const subs = (p.plays || []).filter(x => x.substitution).map(x => minute(x.clock?.displayValue));
+      const inM = p.subbedIn ? (subs[0] ?? null) : (p.starter ? 0 : null);
+      let outM = p.subbedOut ? (p.subbedIn ? subs[1] : subs[0]) ?? null : null;
+      const rid = p.athlete?.id;
+      if (reds[rid] != null && outM == null) outM = reds[rid];
+      const played = p.starter || p.subbedIn;
+      S.mins = played && inM != null ? Math.max(1, Math.min(full, outM ?? full) - inM) : 0;
+      return {
+        id: String(rid), name: p.athlete?.displayName, short: p.athlete?.shortName, no: p.jersey, pos: p.position?.abbreviation || '',
+        st: p.starter ? 1 : 0, si: p.subbedIn ? 1 : 0, so: p.subbedOut ? 1 : 0, in: p.subbedIn ? inM : null, out: outM, place: int(p.formationPlace), s: S,
+      };
+    });
+    teams[r.homeAway] = { id: String(r.team?.id), name: r.team?.displayName, formation: r.formation || '', players };
+  }
+  const events = (s.keyEvents || []).filter(k => /goal|card|substitution|penalty/i.test(k.type?.text || '') && !/kickoff/i.test(k.type?.text || '')).map(k => ({
+    t: k.type?.text, ty: k.type?.type, m: k.clock?.displayValue || '', team: k.team?.id ? String(k.team.id) : null,
+    p: (k.participants || []).map(x => x.athlete?.displayName), pid: (k.participants || []).map(x => x.athlete?.id), so: k.shootout ? 1 : 0,
+  }));
+  const bt = s.boxscore?.teams || [];
+  const bh = bt.find(x => x.homeAway === 'home') || bt[0], ba = bt.find(x => x.homeAway === 'away') || bt[1];
+  const stats = [];
+  if (bh && ba) {
+    const am = {}; for (const x of ba.statistics || []) am[x.name] = x.displayValue;
+    for (const x of bh.statistics || []) stats.push({ k: x.name, l: x.label, h: x.displayValue, a: am[x.name] });
+  }
+  const cs = comp.competitors || [];
+  const ch = cs.find(x => x.homeAway === 'home'), ca = cs.find(x => x.homeAway === 'away');
+  const hasLineup = Object.values(teams).some(t => t.players.some(p => p.st));
+  const shots = parseShots(s, teams), acts = parseActs(s);
+  return {
+    final: !!st.completed, hasLineup, odds: parseOdds(s), sty: styleOf(stats, shots),
+    head: { state: st.state, status: st.shortDetail || st.detail || '', hs: ch ? int(ch.score) : null, as: ca ? int(ca.score) : null, hso: ch ? int(ch.shootoutScore) : null, aso: ca ? int(ca.shootoutScore) : null },
+    detail: { teams, events, stats, venue: s.gameInfo?.venue?.fullName || '', att: s.gameInfo?.attendance || null, shots, acts },
+  };
+}
+async function fetchDetail(env, m) {
+  const now = Date.now();
+  let s;
+  try { s = await espn(ESPN + m.league + '/summary?event=' + m.id); }
+  catch (e) {
+    // count failures only for finished matches; after MAX_DETAIL_FAILS stop the background retries
+    const fails = (m.detail_fails || 0) + (m.completed ? 1 : 0);
+    const give = m.completed && fails >= MAX_DETAIL_FAILS;
+    await env.DB.prepare('UPDATE matches SET detail_try=?, detail_fails=?' + (give ? ", detail_state='gave_up'" : '') + ' WHERE id=?').bind(now, fails, m.id).run();
+    throw e;
+  }
+  const p = parseSummary(s);
+  // finished but ESPN has no lineup data: store what we have and stop retrying
+  let dstate = p.final ? 'final' : (p.hasLineup ? 'lineup' : null);
+  // scoreboard says finished but the summary does not (yet): count it as a failed try
+  let fails = 0;
+  if (m.completed && !p.final) {
+    fails = (m.detail_fails || 0) + 1;
+    if (fails >= MAX_DETAIL_FAILS) dstate = 'gave_up';
+  }
+  const stmts = [];
+  stmts.push(env.DB.prepare('UPDATE matches SET detail=?, detail_state=?, detail_try=?, detail_fails=? WHERE id=?').bind(JSON.stringify(p.detail), dstate, now, fails, m.id));
+  if (p.final) { const o = p.odds || [null, null, null]; stmts.push(env.DB.prepare('UPDATE matches SET dv=2, oh=?, od=?, oa=?, sty=? WHERE id=?').bind(o[0], o[1], o[2], JSON.stringify(p.sty), m.id)); }
+  if (p.head.state === 'post' && p.final) {
+    stmts.push(env.DB.prepare('UPDATE matches SET state=?, status=?, completed=1, home_score=?, away_score=?, home_so=?, away_so=? WHERE id=?')
+      .bind('post', p.head.status, p.head.hs, p.head.as, p.head.hso, p.head.aso, m.id));
+  }
+  if (p.final) {
+    const rows = [];
+    for (const t of Object.values(p.detail.teams)) for (const pl of t.players) {
+      if (!pl.st && !pl.si) continue;
+      const S = pl.s;
+      rows.push('(' + [m.id, pl.id, t.id, t.name, m.league, m.kickoff, pl.name, pl.pos === 'SUB' ? null : pl.pos, pl.st, S.mins, S.goals || 0, S.assists || 0, S.shots || 0, S.sot || 0, S.yc || 0, S.rc || 0, S.fc || 0, S.fs || 0, S.saves || 0, S.conc || 0, S.og || 0, S.offs || 0].map(lit).join(',') + ')');
+    }
+    if (rows.length) stmts.push(env.DB.prepare('INSERT OR REPLACE INTO pstats(match_id,player_id,team_id,tname,league,kickoff,name,pos,starter,mins,goals,assists,shots,sot,yc,rc,fc,fs,saves,conc,og,offs) VALUES ' + rows.join(',')));
+  }
+  await env.DB.batch(stmts);
+  return p;
+}
+
+// ---------- cron ----------
+async function seed(env, season) {
+  const key = 'seed:' + season;
+  if (await kvGet(env, key)) return;
+  const nowIdx = ymIndex(ymNow());
+  const vals = [];
+  for (const [lg] of LEAGUES) for (const ym of seasonMonths(season)) {
+    const d = Math.abs(ymIndex(+ym) - nowIdx); // recent months first
+    vals.push('(' + lit('month:' + lg + ':' + ym) + ',' + d + ')');
+  }
+  await env.DB.prepare('INSERT OR IGNORE INTO jobs(k,due) VALUES ' + vals.join(',')).run();
+  await kvSet(env, key, { at: Date.now() });
+}
+async function runMonthJob(env, k) {
+  const [, lg, ym] = k.split(':');
+  const now = Date.now();
+  let next;
+  const diff = ymIndex(+ym) - ymIndex(ymNow(now));
+  const y = Math.floor(+ym / 100), mo = +ym % 100;
+  const jobSeason = mo >= 7 ? y : y - 1;
+  try {
+    await importMonth(env, lg, ym);
+    // a past season's month more than 2 months back has had its last refresh: drop the job
+    if (jobSeason < curSeason(new Date(now)) && diff < -2) {
+      await env.DB.prepare('DELETE FROM jobs WHERE k=?').bind(k).run();
+      return;
+    }
+    next = diff === 0 ? 15 * MIN : (Math.abs(diff) === 1 ? HOUR : (diff < 0 ? 3 * DAY : 12 * HOUR));
+  } catch (e) { next = 20 * MIN; }
+  await env.DB.prepare('UPDATE jobs SET due=? WHERE k=?').bind(now + next, k).run();
+}
+// Optional: trigger the fill workflow (fill/ folder) on GitHub every hour.
+// Needs Worker secret GH_DISPATCH_TOKEN and variable GH_FILL_REPO ("owner/repo"); skipped when either is missing.
+async function ghDispatch(env, now) {
+  const token = env.GH_DISPATCH_TOKEN, repo = env.GH_FILL_REPO;
+  if (!token || !/^[\w.-]+\/[\w.-]+$/.test(repo || '')) return;
+  const key = 'gh:last';
+  try {
+    const last = await kvGet(env, key);
+    if (last?.ok && now - last.at < 50 * MIN) return;
+    const sameHour = last && Math.floor(last.at / HOUR) === Math.floor(now / HOUR);
+    const attempts = (sameHour ? last.attempts || 1 : 0) + 1;
+    if (attempts > 3 || (last && Math.floor(now / MIN) <= Math.floor(last.at / MIN))) return;
+    const state = { at: now, attempts, status: null, ok: false };
+    // Claim this minute atomically in D1 before contacting GitHub.
+    const claim = await env.DB.prepare('INSERT INTO kv(k,v,t) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,t=excluded.t WHERE kv.v=?')
+      .bind(key, JSON.stringify(state), now, JSON.stringify(last)).run();
+    if (!claim.meta.changes) return;
+    try {
+      const res = await fetch('https://api.github.com/repos/' + repo + '/actions/workflows/fill.yml/dispatches', {
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(10000),
+        headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'purefootball-worker', 'content-type': 'application/json' },
+        body: JSON.stringify({ ref: 'main' })
+      });
+      state.status = res.status;
+      state.ok = res.status === 204;
+      if (!state.ok) state.err = (await res.text()).split(token).join('[redacted]').slice(0, 200);
+    } catch (e) {
+      state.err = ('GitHub dispatch request failed: ' + String(e && e.message || e)).split(token).join('[redacted]').slice(0, 200);
+    }
+    await kvSet(env, key, state);
+  } catch {
+    // If D1 is unavailable, leave the last stored attempt intact and continue the tick.
+  }
+}
+async function tick(env) {
+  await init(env);
+  coreReset();
+  const now = Date.now();
+  // even minutes: detailed-stats backfill only (~30 ESPN requests), so it has the 50-subrequest budget to itself
+  const minute = new Date(now).getUTCMinutes();
+  if (minute >= 23 && minute <= 25) await ghDispatch(env, now);
+  const extMinute = minute % 2 === 0;
+  if (extMinute) {
+    try { if (!(await tickExt(env, now))) await tickOld(env, now); }
+    catch (e) { try { await kvSet(env, 'tick:err', { at: now, msg: String(e && e.message || e).slice(0, 300) }); } catch (e2) { } }
+  }
+  if (!extMinute) {
+  await seed(env, curSeason());
+  await seedOld(env);
+  const due = await env.DB.prepare('SELECT k FROM jobs WHERE due<=? ORDER BY due LIMIT ?').bind(now, MONTH_JOBS_PER_TICK).all();
+  for (const r of due.results || []) await runMonthJob(env, r.k);
+  // details: newly finished first, then upcoming lineups, then backlog
+  // partial index m_pend keeps this cheap: only matches still lacking final details are scanned
+  const soon = iso(now + 70 * MIN), recent = iso(now - 3 * HOUR);
+  const q = await env.DB.prepare(
+    // only rows we could actually pick, so postponed/stale matches don't fill the 60-row window
+    `SELECT id, league, kickoff, completed, state, detail_try, detail_fails FROM matches WHERE (detail_state IS NULL OR detail_state='lineup') AND kickoff<=?
+      AND kickoff>=? AND (completed=1 OR (state='pre' AND kickoff>=?)) ORDER BY kickoff DESC LIMIT 60`).bind(soon, seasonStart(curSeason(new Date(now))), recent).all();
+  const picks = [];
+  let backlog = 0;
+  for (const m of q.results || []) {
+    if (picks.length >= DETAILS_PER_TICK) break;
+    const t = m.detail_try || 0;
+    if (m.completed) {
+      if (now - t < retryWait(m.detail_fails)) continue;
+      const old = Date.parse(m.kickoff) < now - 3 * DAY;
+      if (old && backlog >= 2) continue; // backfill up to 2 per tick (stays inside the free write limit)
+      if (old) backlog++;
+      picks.push(m);
+    } else if (m.state === 'pre' && m.kickoff >= recent && now - t > 15 * MIN) picks.push(m);
+  }
+  for (const m of picks) { try { await fetchDetail(env, m); } catch (e) { /* retried later */ } }
+  // re-read finished matches once for shots / closing odds / style (newest first, 2 per odd minute)
+  try { await tickRefresh(env, now); } catch (e) { /* next tick */ }
+  }
+  // record pre-match chances for the next two days of league fixtures, one league per slot so each tick stays light
+  const slot = [13, 25, 37, 49, 59].indexOf(new Date(now).getUTCMinutes());
+  if (slot >= 0) { try { await savePreds(env, LEAGUES.filter(l => !l[2])[slot][0], now); } catch (e) { /* next hour */ } }
+  // team xG for finished matches: odd minutes only (even minutes belong to the player-stats backfill), 2 matches = 4 requests
+  if (new Date(now).getUTCMinutes() % 2 === 1) { try { await tickTeamXg(env); } catch (e) { /* next tick */ } }
+  // archive news for matches that finished 1.5-6 days ago (ESPN team feeds only reach back about a week)
+  if (new Date(now).getUTCMinutes() === 41) { try { await tickNews(env, now); } catch (e) { /* next hour */ } }
+  // once an hour drop player-table caches nobody has refreshed for a day
+  if (new Date(now).getUTCMinutes() === 7) await env.DB.prepare("DELETE FROM kv WHERE (k LIKE 'pl:%' OR k LIKE 'pl2:%' OR k LIKE 'pl3:%' OR k LIKE 'cal:%' OR k LIKE 'rt:%' OR k LIKE 'rt2:%' OR k LIKE 'tr:%' OR k LIKE 'tr2:%' OR k LIKE 'tr3:%' OR k LIKE 'tr4:%' OR k LIKE 'tl1:%' OR k LIKE 'tl2:%' OR k LIKE 'tl3:%' OR k LIKE 'tr5:%' OR k LIKE 'txg:%' OR k LIKE 'rec1:%' OR k LIKE 'sty1:%' OR k LIKE 'cs1:%' OR k LIKE 'role1:%' OR k LIKE 'tac1:%' OR k LIKE 'taca1:%') AND t<?").bind(now - DAY).run();
+}
+
+// ---------- API ----------
+const json = (d, s = 200, maxAge = 30) => new Response(JSON.stringify(d), { status: s, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=' + maxAge } });
+const leagueOk = l => LKEYS.has(l);
+
+async function apiStandings(env, league) {
+  const k = 'std:' + league;
+  let v = await kvGet(env, k, 30 * MIN);
+  if (v) return v;
+  try {
+    const j = await espn(ESPN2 + league + '/standings');
+    const groups = (j.children || []).map(ch => ({
+      name: ch.name,
+      rows: (ch.standings?.entries || []).map(e => {
+        const S = {}; for (const x of e.stats || []) S[x.name] = x.value ?? x.displayValue;
+        return { rank: S.rank, id: String(e.team?.id), name: e.team?.displayName, abbr: e.team?.abbreviation, gp: S.gamesPlayed, w: S.wins, d: S.ties, l: S.losses, gf: S.pointsFor, ga: S.pointsAgainst, gd: S.pointDifferential, pts: S.points, note: e.note?.description || '', color: e.note?.color || '' };
+      }).sort((a, b) => (a.rank || 99) - (b.rank || 99)),
+    }));
+    v = { league, season: j.season?.year ?? null, groups };
+    await kvSet(env, k, v);
+    return v;
+  } catch (e) {
+    const old = await kvGet(env, k);
+    if (old) return old;
+    throw e;
+  }
+}
+const MATCH_LIST = 'id, league, season, stage, kickoff, state, status, completed, home_id, home_name, home_abbr, away_id, away_name, away_abbr, home_score, away_score, home_so, away_so, leg, note';
+async function apiMatches(env, u) {
+  const from = u.searchParams.get('from'), to = u.searchParams.get('to'), league = u.searchParams.get('league');
+  if (!from || !to) return json({ error: 'from/to required' }, 400);
+  let sql = 'SELECT ' + MATCH_LIST + ' FROM matches WHERE kickoff>=? AND kickoff<?';
+  const b = [iso(from), iso(to)];
+  if (league && leagueOk(league)) { sql += ' AND league=?'; b.push(league); }
+  sql += ' ORDER BY kickoff LIMIT 600';
+  const r = await env.DB.prepare(sql).bind(...b).all();
+  return json({ matches: r.results });
+}
+async function apiMatch(env, id) {
+  let m = await env.DB.prepare('SELECT * FROM matches WHERE id=?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  const near = Date.now() > Date.parse(m.kickoff) - 90 * MIN;
+  const needs = (m.completed && m.detail_state !== 'final') || (!m.completed && near && m.detail_state !== 'lineup') || (m.state === 'in');
+  if (needs && Date.now() - (m.detail_try || 0) > 2 * MIN) {
+    try { await fetchDetail(env, m); m = await env.DB.prepare('SELECT * FROM matches WHERE id=?').bind(id).first(); } catch (e) { /* show what we have */ }
+  }
+  // finished before v20: read the summary again once for shots / odds (1 request)
+  if (m.completed && m.detail_state === 'final' && !(m.dv >= 1) && Date.now() - (m.detail_try || 0) > 2 * MIN) {
+    try { await env.DB.prepare('UPDATE matches SET detail_try=? WHERE id=?').bind(Date.now(), id).run(); await refreshDetail(env, m); m = await env.DB.prepare('SELECT * FROM matches WHERE id=?').bind(id).first(); }
+    catch (e) { /* show what we have */ }
+  }
+  m.detail = m.detail ? JSON.parse(m.detail) : null;
+  try { m.ratings = await matchRatings(env, m); } catch (e) { m.ratings = null; }
+  m.xgt = m.completed ? xgTimeline(m, m.detail) : null;
+  if (m.detail) { delete m.detail.shots; delete m.detail.acts; }
+  delete m.sty;
+  return json(m, 200, 20);
+}
+async function apiTeam(env, id, u) {
+  const season = int(u.searchParams.get('season')) || curSeason();
+  const ms = await env.DB.prepare('SELECT ' + MATCH_LIST + ' FROM matches WHERE (home_id=? OR away_id=?) AND season=? ORDER BY kickoff').bind(id, id, season).all();
+  const list = ms.results || [];
+  let league = u.searchParams.get('league');
+  if (!leagueOk(league || '')) league = (list.find(x => !LEAGUES.find(l => l[0] === x.league)?.[2]) || list[0] || {}).league;
+  const any = list[0];
+  const name = any ? (any.home_id === id ? any.home_name : any.away_name) : '';
+  const squad = league ? await getSquad(env, league, id) : null;
+  return json({ id, name, league, season, matches: list, squad });
+}
+// every sort is an aggregate over the whole range (a bare column here would read one arbitrary match)
+// p = pstats, x = px (detailed stats; only for matches the fill has reached). XM = minutes in matches that have detailed stats
+const XM = 'SUM(CASE WHEN x.player_id IS NOT NULL THEN p.mins ELSE 0 END)', GX = 'SUM(CASE WHEN x.player_id IS NOT NULL THEN p.goals ELSE 0 END)';
+const SORTS = { g90: 'SUM(p.goals)*90.0/SUM(p.mins)', a90: 'SUM(p.assists)*90.0/SUM(p.mins)', ga90: 'SUM(p.goals+p.assists)*90.0/SUM(p.mins)', goals: 'SUM(p.goals)', assists: 'SUM(p.assists)', ga: 'SUM(p.goals)+SUM(p.assists)', shots: 'SUM(p.shots)', sot: 'SUM(p.sot)', mins: 'SUM(p.mins)', apps: 'COUNT(*)', yc: 'SUM(p.yc)', rc: 'SUM(p.rc)', saves: 'SUM(p.saves)', fs: 'SUM(p.fs)', fc: 'SUM(p.fc)',
+  xg: 'SUM(x.xg)', xa: 'SUM(x.xa)', xg90: 'SUM(x.xg)*90.0/' + XM, xa90: 'SUM(x.xa)*90.0/' + XM, gmxg: GX + '-SUM(x.xg)', xgmg: 'SUM(x.xg)-' + GX };
+async function apiPlayers(env, u) {
+  let from = u.searchParams.get('from') || iso(Date.UTC(curSeason(), 6, 1)), to = u.searchParams.get('to') || iso(Date.now() + DAY);
+  if (isNaN(Date.parse(from))) from = iso(Date.UTC(curSeason(), 6, 1));
+  if (isNaN(Date.parse(to))) to = iso(Date.now() + DAY);
+  if (Date.parse(from) > Date.parse(to)) [from, to] = [to, from];
+  const league = u.searchParams.get('league') || 'all', team = u.searchParams.get('team');
+  const sk = SORTS[u.searchParams.get('sort')] ? u.searchParams.get('sort') : 'goals', sort = SORTS[sk];
+  // per-90 rankings need a minutes floor, otherwise a 10-minute cameo with one goal tops the table
+  const per90 = /90$/.test(sk);
+  const minMins = per90 ? Math.min(3000, Math.max(90, int(u.searchParams.get('min')) || 450)) : 0;
+  let where = 'p.kickoff>=? AND p.kickoff<? AND (p.mins>0 OR p.starter=1)';
+  const b = [iso(from), iso(to)];
+  if (league === 'leagues') where += " AND p.league IN ('eng.1','esp.1','ger.1','ita.1','fra.1')";
+  else if (league === 'uefa') where += " AND p.league LIKE 'uefa.%'";
+  else if (leagueOk(league)) { where += ' AND p.league=?'; b.push(league); }
+  if (team) { where += ' AND p.team_id=?'; b.push(team); }
+  // a stat ranking only lists players who have that stat (no wall of zeros under "red cards");
+  // team and position come from the player's latest match in range, so a transfer shows the current club
+  // xG per 90 counts only minutes in matches with detailed stats
+  const minCol = /^x[ga]90$/.test(sk) ? XM : 'SUM(p.mins)';
+  const having = [sk === 'mins' || sk === 'apps' ? '' : sort + '>0', per90 ? minCol + '>=' + minMins : ''].filter(Boolean);
+  const sql = `SELECT p.player_id id, MAX(p.name) name, MAX(CASE WHEN p.pos<>'' THEN p.kickoff||'|'||p.pos END) lp, MAX(p.kickoff||'|'||p.team_id||'|'||COALESCE(p.tname,'')) lt, COUNT(*) apps, SUM(p.starter) starts, SUM(p.mins) mins,
+    SUM(p.goals) goals, SUM(p.assists) assists, SUM(p.shots) shots, SUM(p.sot) sot, SUM(p.yc) yc, SUM(p.rc) rc, SUM(p.fc) fc, SUM(p.fs) fs, SUM(p.saves) saves, SUM(p.conc) conc, SUM(p.og) og,
+    ROUND(SUM(x.xg), 2) xg, ROUND(SUM(x.xa), 2) xa, ${XM} xgm, ${GX} gx, SUM(CASE WHEN x.player_id IS NOT NULL THEN p.assists ELSE 0 END) ax
+    FROM pstats p LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE ${where} GROUP BY p.player_id${having.length ? ' HAVING ' + having.join(' AND ') : ''}
+    ORDER BY ROUND(${sort}, 6) DESC, SUM(p.mins) ${per90 ? 'DESC' : 'ASC'}, MAX(p.name) LIMIT 100`;
+  // the aggregate reads every pstats row in the date range: cache it for PLAYERS_TTL so repeat views read 1 row
+  const ck = 'pl3:' + [from, u.searchParams.get('to') || 'now', league, sk, team || '', minMins].join('|');
+  let players = await kvGet(env, ck, PLAYERS_TTL);
+  if (!players) {
+    players = (await env.DB.prepare(sql).bind(...b).all()).results.map(r => {
+      const t = String(r.lt || '').split('|'), q = r.lp ? String(r.lp).split('|') : [];
+      const { lp, lt, ...o } = r;
+      return { ...o, pos: q[1] || null, team_id: t[1] || null, tname: t.slice(2).join('|') || null };
+    });
+    await kvSet(env, ck, players);
+  }
+  return json({ from, to, league, sort: sk, min: minMins, players }, 200, 60);
+}
+async function apiPlayer(env, id, u) {
+  const from = u.searchParams.get('from') || iso(Date.UTC(curSeason(), 6, 1)), to = u.searchParams.get('to') || iso(Date.now() + DAY);
+  const r = await env.DB.prepare(`SELECT p.*, m.home_id, m.home_name, m.away_id, m.away_name, m.home_score, m.away_score, m.stage, ${PX_SEL} FROM pstats p JOIN matches m ON m.id=p.match_id
+    LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE p.player_id=? AND p.kickoff>=? AND p.kickoff<? ORDER BY p.kickoff DESC`).bind(id, iso(from), iso(to)).all();
+  const rows = r.results || [];
+  // a substitute's row has no position: rate him in the position he plays most
+  const pm = {}; for (const x of rows) if (x.pos) pm[x.pos] = (pm[x.pos] || 0) + (x.mins || 0);
+  let usual = Object.keys(pm).sort((a, b) => pm[b] - pm[a] || (a < b ? -1 : 1))[0];
+  if (!usual && rows.length) usual = (await usualPos(env, [id]))[id];
+  const matches = rows.map(x => {
+    const rt = matchRating(x, posGroup(x.pos || usual));
+    const o = { ...x, r: rt };
+    for (const k of PXM) if (k !== 'xg' && k !== 'xa') delete o[k];
+    return o;
+  });
+  return json({ id, from, to, matches }, 200, 60);
+}
+const KO = ['knockout-round-playoffs', 'round-of-32', 'round-of-16', 'quarterfinals', 'semifinals', 'final'];
+async function apiBracket(env, u) {
+  const league = u.searchParams.get('league');
+  if (!leagueOk(league)) return json({ error: 'league' }, 400);
+  const season = int(u.searchParams.get('season')) || curSeason();
+  const q = () => env.DB.prepare('SELECT ' + MATCH_LIST + ' FROM matches WHERE league=? AND season=? AND stage IN (' + KO.map(lit).join(',') + ') ORDER BY kickoff').bind(league, season).all();
+  let r = await q();
+  if (!(r.results || []).length && season < curSeason()) {
+    const k = 'ko-import:' + league + ':' + season;
+    if (!(await kvGet(env, k))) {
+      for (const ym of [(season + 1) + '02', (season + 1) + '03', (season + 1) + '04', (season + 1) + '05']) { try { await importMonth(env, league, ym); } catch (e) { } }
+      await kvSet(env, k, 1);
+      r = await q();
+    }
+  }
+  return json({ league, season, stages: KO, matches: r.results }, 200, 120);
+}
+// ---------- preview & followed teams (use m_home / m_away indexes; ~100 rows per call) ----------
+async function lastMatches(env, team, before, n) {
+  const r = await env.DB.prepare('SELECT ' + MATCH_LIST + ' FROM matches WHERE (home_id=? OR away_id=?) AND completed=1 AND kickoff<? ORDER BY kickoff DESC LIMIT ?').bind(team, team, before, n).all();
+  return r.results || [];
+}
+async function apiPreview(env, id) {
+  const m = await env.DB.prepare('SELECT ' + MATCH_LIST + ' FROM matches WHERE id=?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  const [home, away, h2h] = await Promise.all([
+    lastMatches(env, m.home_id, m.kickoff, 5),
+    lastMatches(env, m.away_id, m.kickoff, 5),
+    env.DB.prepare('SELECT ' + MATCH_LIST + ' FROM matches WHERE ((home_id=? AND away_id=?) OR (home_id=? AND away_id=?)) AND completed=1 AND kickoff<? ORDER BY kickoff DESC LIMIT 6')
+      .bind(m.home_id, m.away_id, m.away_id, m.home_id, m.kickoff).all().then(r => r.results || []),
+  ]);
+  let table = null;
+  try {
+    const st = await apiStandings(env, m.league);
+    for (const g of st.groups || []) {
+      const h = g.rows.find(r => r.id === m.home_id), a = g.rows.find(r => r.id === m.away_id);
+      if (h || a) { table = { group: g.name, size: g.rows.length, home: h || null, away: a || null }; break; }
+    }
+  } catch (e) { /* standings optional */ }
+  // win/draw/loss chances from the league strength model (domestic leagues only: cup sides come from different leagues)
+  let prob = null;
+  if (!m.completed && !String(m.league).startsWith('uefa.') && leagueOk(m.league)) {
+    try { const f = ((await apiTeamRating(env, m.league)).fix || []).find(x => x[0] === String(m.id)); if (f) prob = { w: f[3], d: f[4], l: +Math.max(0, 1 - f[3] - f[4]).toFixed(3) }; } catch (e) { /* optional */ }
+  }
+  return json({ match: m, home, away, h2h, table, prob }, 200, 300);
+}
+async function apiFollow(env, u) {
+  const ids = (u.searchParams.get('teams') || '').split(',').filter(x => /^\d+$/.test(x)).slice(0, 12);
+  const now = iso(Date.now());
+  const out = await Promise.all(ids.map(async t => {
+    const [last] = await lastMatches(env, t, now, 1);
+    const next = await env.DB.prepare('SELECT ' + MATCH_LIST + ' FROM matches WHERE (home_id=? OR away_id=?) AND completed=0 AND kickoff>=? ORDER BY kickoff LIMIT 1').bind(t, t, iso(Date.now() - 3 * HOUR)).first();
+    return { id: t, last: last || null, next: next || null };
+  }));
+  return json({ teams: out }, 200, 120);
+}
+// ---------- calendar subscription (.ics) ----------
+const SUB_ID = /^[a-z0-9]{16,32}$/;
+async function apiSub(env, req) {
+  if (req.method !== 'POST') return json({ error: 'POST only' }, 405, 0);
+  let b; try { b = await req.json(); } catch (e) { return json({ error: 'bad json' }, 400, 0); }
+  if (!b || !SUB_ID.test(String(b.id || ''))) return json({ error: 'id' }, 400, 0);
+  const teams = [...new Set((Array.isArray(b.teams) ? b.teams : []).map(String).filter(x => /^\d+$/.test(x)))].slice(0, 12);
+  await kvSet(env, 'sub:' + b.id, teams);
+  return json({ ok: true, teams }, 200, 0);
+}
+// team-name translations live in the page script; pull them out once so the feed can be in Chinese
+let TEAMZH_SRV = null;
+function teamZh() {
+  if (TEAMZH_SRV) return TEAMZH_SRV;
+  try { const m = APP_HTML.match(/const TEAMZH=(\{.*?\});/); TEAMZH_SRV = m ? JSON.parse(m[1]) : {}; } catch (e) { TEAMZH_SRV = {}; }
+  return TEAMZH_SRV;
+}
+const icsEsc = s => String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/;/g, '\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+const icsTime = t => new Date(t).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+function icsFold(line) { // RFC 5545: lines over 75 octets continue on the next line with a leading space
+  const enc = new TextEncoder(); if (enc.encode(line).length <= 75) return line;
+  const out = []; let cur = '', n = 0;
+  for (const ch of line) { const b = enc.encode(ch).length; if (n + b > (out.length ? 74 : 75)) { out.push(cur); cur = ''; n = 0; } cur += ch; n += b; }
+  out.push(cur); return out.join('\r\n ');
+}
+async function calIcs(req, env, u, ctx) {
+  const zh = u.searchParams.get('lang') !== 'en';
+  // ?sub=<id>: a fixed link whose team list the page keeps up to date (POST /api/sub); ?teams=1,2 still works
+  let teams = u.searchParams.get('teams') || '';
+  const sub = u.searchParams.get('sub');
+  if (sub && SUB_ID.test(sub)) { await init(env); teams = ((await kvGet(env, 'sub:' + sub)) || []).join(','); }
+  const ids = [...new Set(teams.split(',').filter(x => /^\d+$/.test(x)))].slice(0, 12).sort();
+  // calendar apps re-poll often: edge cache (custom domains only; a no-op on workers.dev), then a 1-hour copy in kv
+  const key = new Request(u.origin + '/cal.ics?teams=' + ids.join(',') + '&lang=' + (zh ? 'zh' : 'en'));
+  const cache = caches.default;
+  const hit = await cache.match(key);
+  if (hit) return hit;
+  await init(env);
+  const kvk = 'cal:' + ids.join(',') + ':' + (zh ? 'zh' : 'en') + ':' + u.host;
+  const send = body => new Response(body, { headers: {
+    'content-type': 'text/calendar; charset=utf-8', 'content-disposition': 'inline; filename="purefootball.ics"',
+    'cache-control': 'public, max-age=3600' } });
+  const saved = await kvGet(env, kvk, HOUR);
+  if (saved) return send(saved);
+  let rows = [];
+  if (ids.length) {
+    const q = '?,'.repeat(ids.length).slice(0, -1), from = iso(Date.now() - 30 * DAY), to = iso(Date.now() + 180 * DAY);
+    const sel = 'SELECT ' + MATCH_LIST + ', venue FROM matches WHERE ';
+    const r = await env.DB.prepare(sel + 'home_id IN (' + q + ') AND kickoff>=? AND kickoff<? UNION ' + sel + 'away_id IN (' + q + ') AND kickoff>=? AND kickoff<? ORDER BY kickoff LIMIT 400')
+      .bind(...ids, from, to, ...ids, from, to).all();
+    rows = r.results || [];
+  }
+  const tz = teamZh(), TN = n => (zh && tz[n]) || n;
+  const EN = { 'eng.1': 'Premier League', 'esp.1': 'LaLiga', 'ger.1': 'Bundesliga', 'ita.1': 'Serie A', 'fra.1': 'Ligue 1', 'uefa.champions': 'Champions League', 'uefa.europa': 'Europa League', 'uefa.europa.conf': 'Conference League' };
+  const LN = Object.fromEntries(LEAGUES.map(([k, z]) => [k, zh ? z : EN[k] || k]));
+  const stamp = icsTime(Date.now());
+  const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//purefootball//cal//ZH', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'X-WR-CALNAME:' + icsEsc(zh ? '纯净球讯 · 我的球队' : 'Pure Football · My teams'), 'X-WR-TIMEZONE:UTC',
+    'REFRESH-INTERVAL;VALUE=DURATION:PT1H', 'X-PUBLISHED-TTL:PT1H'];
+  for (const m of rows) {
+    const h = TN(m.home_name), a = TN(m.away_name);
+    const done = m.completed && m.home_score != null;
+    const pens = done && m.home_so != null ? ' (' + (zh ? '点球 ' : 'pens ') + m.home_so + '-' + m.away_so + ')' : '';
+    const title = (done ? h + ' ' + m.home_score + '-' + m.away_score + ' ' + a + pens : h + ' vs ' + a) + ' · ' + (LN[m.league] || m.league);
+    const st = new Date(m.kickoff).getTime();
+    const cancelled = /postpon|cancel|延期|取消/i.test(m.status || '');
+    L.push('BEGIN:VEVENT', 'UID:' + m.id + '@purefootball', 'DTSTAMP:' + stamp, 'DTSTART:' + icsTime(st), 'DTEND:' + icsTime(st + 2 * HOUR),
+      'SUMMARY:' + icsEsc((cancelled ? (zh ? '[延期] ' : '[Postponed] ') : '') + title),
+      'DESCRIPTION:' + icsEsc((zh ? '比赛详情：' : 'Match page: ') + u.origin + '/#/m/' + m.id),
+      'URL:' + u.origin + '/#/m/' + m.id);
+    if (m.venue) L.push('LOCATION:' + icsEsc(m.venue));
+    if (cancelled) L.push('STATUS:CANCELLED');
+    if (!done && st > Date.now()) L.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + icsEsc(h + ' vs ' + a), 'TRIGGER:-PT30M', 'END:VALARM');
+    L.push('END:VEVENT');
+  }
+  L.push('END:VCALENDAR');
+  const body = L.map(icsFold).join('\r\n') + '\r\n';
+  await kvSet(env, kvk, body);
+  const res = send(body);
+  if (ctx) ctx.waitUntil(cache.put(key, res.clone()).catch(() => { }));
+  return res;
+}
+// ---------- past seasons + detailed player stats + player rating ----------
+// Past seasons are kept lean: one row per player per match in pold (WITHOUT ROWID, no extra index), top-5 leagues only.
+// Detailed per-player stats (tackles, passes, xG ...) come from ESPN's core API, one request per player per match,
+// stored in px (WITHOUT ROWID). Only seasons from last season on have them; older seasons return zeros.
+const OLD_SEASONS = 2;
+const OLD_LEAGUES = ['eng.1', 'esp.1', 'ger.1', 'ita.1', 'fra.1'];
+const CORE = 'https://sports.core.api.espn.com/v2/sports/soccer/leagues/';
+const seasonStart = s => iso(Date.UTC(s, 6, 1));
+const PXMAP = { expectedGoals: 'xg', expectedAssists: 'xa', shotAssists: 'kp', bigChanceCreated: 'bcc', totalPasses: 'pas', accuratePasses: 'pasa', successfulFinalThirdPasses: 'ft3', totalTackles: 'tk', effectiveTackles: 'tkw', interceptions: 'itc', ballRecovery: 'rec', totalClearance: 'clr', outfielderBlock: 'blk', duelsWon: 'dw', duelsLost: 'dl', aerialsWon: 'aw', aerialsLost: 'al', touches: 'tch', wonContest: 'drb', totalContest: 'drt', turnover: 'tov', progressiveCarries: 'prog', goalsPrevented: 'gp', touchesInOppBox: 'tib', penAreaEntries: 'pae', finalThirdEntries: 'f3e', bigChanceMissed: 'bcm', possWonAtt3rd: 'pwa', possWonMid3rd: 'pwm', possWonDef3rd: 'pwd' };
+const PXM = Object.values(PXMAP);
+const PXCOLS = ['player_id', 'match_id', 'season', 'team_id', 'kickoff', 'pos', 'mins', ...PXM];
+async function seedOld(env) {
+  const cs = curSeason();
+  for (let s = cs - OLD_SEASONS; s < cs; s++) {
+    const key = 'seedold:' + s;
+    if (await kvGet(env, key)) continue;
+    const vals = [];
+    for (const lg of OLD_LEAGUES) for (const ym of seasonMonths(s)) vals.push('(' + lit('month:' + lg + ':' + ym) + ',' + (1000 + vals.length) + ')');
+    await env.DB.prepare('INSERT OR IGNORE INTO jobs(k,due) VALUES ' + vals.join(',')).run();
+    await kvSet(env, key, { at: Date.now() });
+  }
+}
+// fetch every player's detailed stats for one match; returns { stmt, state } (state 1 = stored, 2 = no data, null = retry)
+async function extRows(env, m, detail) {
+  const list = extList(detail);
+  if (!list.length) return { state: 2 };
+  let err = null;
+  const one = async ([tid, p]) => {
+    try {
+      const j = await espnCore(env, CORE + m.league + '/events/' + m.id + '/competitions/' + m.id + '/competitors/' + tid + '/roster/' + p.id + '/statistics/0');
+      const o = {};
+      for (const c of j.splits?.categories || []) for (const x of c.stats || []) if (PXMAP[x.name] && x.value != null) o[PXMAP[x.name]] = Number(x.value);
+      return [tid, p, o];
+    } catch (e) { err ??= String(e && e.message || e).slice(0, 200); return null; }
+  };
+  // one request first: if the core API refuses us, the header check runs once instead of 30 times in parallel
+  const res = [await one(list[0])];
+  if (coreBlocked) return { state: null, blocked: true, ok: 0, total: list.length, err };
+  res.push(...await Promise.all(list.slice(1).map(one)));
+  // second chance for the ones that failed, while the tick's core budget lasts
+  const failed = res.map((r, k) => r ? -1 : k).filter(k => k >= 0);
+  for (const k of failed) { if (coreBlocked || coreN >= CORE_MAX) break; res[k] = await one(list[k]); }
+  return { ...extBuild(env, m, list, res), err, blocked: coreBlocked };
+}
+function extList(detail) {
+  const list = [];
+  for (const t of Object.values(detail?.teams || {})) for (const p of t.players || []) if (p.st || p.si) list.push([t.id, p]);
+  return list;
+}
+// res[i] = [tid, p, o] or null for list[i]; o holds our px keys
+function extBuild(env, m, list, res) {
+  const ok = res.filter(Boolean);
+  if (ok.length < list.length * 0.6) return { state: null, ok: ok.length, total: list.length };
+  // seasons without the detailed feed answer with all zeros
+  if (!ok.some(([, , o]) => (o.pas || 0) > 0 || (o.tch || 0) > 0 || (o.tk || 0) > 0)) return { state: 2, ok: ok.length, total: list.length };
+  const rows = ok.map(([tid, p, o]) => '(' + [p.id, m.id, m.season, tid, m.kickoff, p.pos === 'SUB' ? null : (p.pos || null), p.s?.mins || 0, ...PXM.map(k => o[k] ?? null)].map(lit).join(',') + ')');
+  return { state: 1, ok: ok.length, total: list.length, stmt: env.DB.prepare('INSERT OR REPLACE INTO px(' + PXCOLS.join(',') + ') VALUES ' + rows.join(',')) };
+}
+async function fetchOld(env, m) {
+  const now = Date.now();
+  let s;
+  try { s = await espn(ESPN + m.league + '/summary?event=' + m.id); }
+  catch (e) {
+    const fails = (m.detail_fails || 0) + 1;
+    await env.DB.prepare('UPDATE matches SET detail_try=?, detail_fails=?' + (fails >= 4 ? ", detail_state='gave_up'" : '') + ' WHERE id=?').bind(now, fails, m.id).run();
+    return 'summary';
+  }
+  const p = parseSummary(s);
+  // detailed stats only exist from last season on
+  let ext = { state: 2 };
+  if (p.final && m.season >= curSeason(new Date(now)) - 1) ext = await extRows(env, m, p.detail);
+  const stmts = [env.DB.prepare('UPDATE matches SET detail=?, detail_state=?, detail_try=?, detail_fails=0, ext=?, ext_try=? WHERE id=?').bind(JSON.stringify(p.detail), p.final ? 'final' : 'gave_up', now, ext.state, now, m.id)];
+  const rows = [];
+  for (const t of Object.values(p.detail.teams)) for (const pl of t.players) {
+    if (!pl.st && !pl.si) continue;
+    const S = pl.s;
+    rows.push('(' + [pl.id, m.id, m.season, m.league, t.id, m.kickoff, pl.pos === 'SUB' ? null : pl.pos, pl.st, S.mins, S.goals || 0, S.assists || 0, S.shots || 0, S.sot || 0, S.saves || 0, S.conc || 0].map(lit).join(',') + ')');
+  }
+  if (p.final && rows.length) stmts.push(env.DB.prepare('INSERT OR REPLACE INTO pold(player_id,match_id,season,league,team_id,kickoff,pos,starter,mins,goals,assists,shots,sot,saves,conc) VALUES ' + rows.join(',')));
+  if (ext.stmt) stmts.push(ext.stmt);
+  await env.DB.batch(stmts);
+  return ext.state === 1 ? 'ext' : 'summary';
+}
+// one old match per tick when it needs detailed stats (~30 requests), up to 3 when it only needs the summary
+async function tickOld(env, now) {
+  const cs = curSeason(new Date(now)), curStart = seasonStart(cs);
+  // the month imports land on the day of the first seed: start the per-match backfill the next UTC day to spread the writes
+  const sd = await kvGet(env, 'seedold:' + (cs - 1));
+  const startOk = sd && iso(sd.at).slice(0, 10) < iso(now).slice(0, 10);
+  let did = false;
+  if (startOk) {
+    const ms = (await env.DB.prepare(`SELECT id, league, kickoff, season, detail_fails FROM matches WHERE (detail_state IS NULL OR detail_state='lineup') AND kickoff<? AND kickoff>=?
+      AND completed=1 AND COALESCE(detail_try,0)<? ORDER BY kickoff DESC LIMIT 3`).bind(curStart, seasonStart(cs - OLD_SEASONS), now - 30 * MIN).all()).results || [];
+    for (const m of ms) { did = true; if ((await fetchOld(env, m)) === 'ext' || m.season >= cs - 1) break; }
+  }
+  if (new Date(now).getUTCMinutes() === 17) {
+    const lo = seasonStart(cs - OLD_SEASONS);
+    const a = await env.DB.prepare("SELECT COUNT(*) n, SUM(CASE WHEN completed=1 AND (detail_state IS NULL OR detail_state='lineup') THEN 1 ELSE 0 END) left FROM matches WHERE kickoff>=? AND kickoff<?").bind(lo, curStart).first();
+    const keys = [];
+    for (let s = cs - OLD_SEASONS; s < cs; s++) for (const lg of OLD_LEAGUES) for (const ym of seasonMonths(s)) keys.push(lit('month:' + lg + ':' + ym));
+    const j = await env.DB.prepare('SELECT COUNT(*) n FROM jobs WHERE k IN (' + keys.join(',') + ')').first();
+    const x = await env.DB.prepare("SELECT COUNT(*) n FROM matches WHERE ext IS NULL AND detail_state='final' AND kickoff>=?").bind(curStart).first();
+    await kvSet(env, 'old:prog', { total: a.n || 0, left: a.left || 0, monthsLeft: j.n || 0, extLeft: x.n || 0, at: now });
+  }
+  return did;
+}
+// detailed stats for this season's finished matches (newest first)
+async function tickExt(env, now) {
+  const cs = curSeason(new Date(now));
+  // the first deploy ran this next to other fetches and ran out of subrequests: every match gave up. Retry them once.
+  if (!(await kvGet(env, 'extreset:2'))) {
+    await env.DB.prepare("UPDATE matches SET ext=NULL, ext_fail=0, ext_try=NULL WHERE (ext=3 OR ext_fail>0) AND kickoff>=?").bind(seasonStart(cs - 1)).run();
+    await kvSet(env, 'extreset:2', { at: now });
+  }
+  // this season first (newest first), then last season's matches whose detailed stats failed during the old backfill
+  const m = await env.DB.prepare(`SELECT id, league, kickoff, season, detail, ext_fail FROM matches WHERE ext IS NULL AND detail_state='final' AND kickoff>=?
+    AND COALESCE(ext_try,0)<? ORDER BY kickoff DESC LIMIT 1`).bind(seasonStart(cs - 1), now - 20 * MIN).first();
+  if (!m) return false;
+  let ext;
+  try { ext = await extRows(env, m, m.detail ? JSON.parse(m.detail) : null); } catch (e) { ext = { state: null, err: String(e && e.message || e).slice(0, 200) }; }
+  try { await kvSet(env, 'ext:last', { at: now, id: m.id, state: ext.state ?? null, ok: ext.ok ?? null, total: ext.total ?? null, blocked: !!coreBlocked, err: ext.err || null }); } catch (e) { }
+  // a blocked core API is not this match's fault: try again later without counting it
+  const fails = ext.state == null ? (m.ext_fail || 0) + (coreBlocked ? 0 : 1) : 0;
+  const state = ext.state ?? (fails >= 5 ? 3 : null);
+  const stmts = [env.DB.prepare('UPDATE matches SET ext=?, ext_try=?, ext_fail=?, xv=? WHERE id=?').bind(state, now, fails, state === 1 ? 1 : null, m.id)];
+  if (ext.stmt) stmts.push(ext.stmt);
+  await env.DB.batch(stmts);
+  return true;
+}
+async function getSquad(env, league, team) {
+  const k = 'squad:' + team;
+  let squad = await kvGet(env, k, DAY);
+  if (squad) return squad;
+  try {
+    const j = await espn(ESPN + league + '/teams/' + team + '/roster');
+    squad = { players: (j.athletes || []).map(a => ({ id: String(a.id), name: a.displayName, no: a.jersey || '', age: a.age || null, nat: a.citizenship || '', pos: a.position?.abbreviation || '', posName: a.position?.displayName || '', inj: (a.injuries || []).length ? 1 : 0 })) };
+    await kvSet(env, k, squad);
+  } catch (e) { squad = await kvGet(env, k); }
+  return squad;
+}
+function posGroup(pos) {
+  const p = String(pos || '').toUpperCase();
+  if (/^G/.test(p)) return 'GK';
+  if (/^(CD|CB|LB|RB|LWB|RWB|SW|D)(\b|-|$)/.test(p)) return 'DEF';
+  if (/M/.test(p)) return 'MID';
+  return 'FWD';
+}
+const PEAK = { FWD: [24, 29], MID: [25, 30], DEF: [26, 31], GK: [27, 33] };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const p90 = (x, mins) => mins > 0 ? x * 90 / mins : 0;
+// metric catalogue: base = from pstats/pold (goals etc.), px = detailed feed; sum of several keys allowed
+const MET = {
+  g: { zh: '进球', en: 'Goals', base: ['g'] }, a: { zh: '助攻', en: 'Assists', base: ['a'] }, ga: { zh: '进球+助攻', en: 'Goals + assists', base: ['g', 'a'] },
+  sh: { zh: '射门', en: 'Shots', base: ['sh'] }, sot: { zh: '射正', en: 'Shots on target', base: ['sot'] },
+  xg: { zh: '预期进球 xG', en: 'Expected goals (xG)', px: ['xg'] }, xa: { zh: '预期助攻 xA', en: 'Expected assists (xA)', px: ['xa'] },
+  kp: { zh: '创造射门机会', en: 'Chances created', px: ['kp'] }, pasa: { zh: '成功传球', en: 'Accurate passes', px: ['pasa'] },
+  ft3: { zh: '进攻三区成功传球', en: 'Final-third passes', px: ['ft3'] }, prog: { zh: '带球推进', en: 'Progressive carries', px: ['prog'] },
+  drb: { zh: '过人成功', en: 'Dribbles won', px: ['drb'] }, tch: { zh: '触球', en: 'Touches', px: ['tch'] },
+  tkint: { zh: '抢断+拦截', en: 'Tackles + interceptions', px: ['tk', 'itc'] }, rec: { zh: '夺回球权', en: 'Ball recoveries', px: ['rec'] },
+  clr: { zh: '解围', en: 'Clearances', px: ['clr'] }, blk: { zh: '封堵射门', en: 'Blocks', px: ['blk'] },
+  dw: { zh: '对抗成功', en: 'Duels won', px: ['dw'] }, aw: { zh: '争顶成功', en: 'Aerials won', px: ['aw'] },
+};
+// per-position weights (per-90 value relative to the average regular player in the same position)
+const WEIGHTS = {
+  FWD: { g: .2, xg: .2, sot: .1, a: .1, xa: .1, kp: .1, drb: .1, tch: .1 },
+  MID: { ga: .1, xa: .15, kp: .15, pasa: .15, ft3: .1, prog: .1, tkint: .15, rec: .1 },
+  DEF: { tkint: .25, clr: .15, rec: .1, dw: .15, aw: .1, pasa: .15, blk: .1 },
+};
+const TABLE = {
+  FWD: ['g', 'xg', 'sh', 'sot', 'xa', 'kp', 'drb', 'tch'],
+  MID: ['ga', 'xa', 'kp', 'pasa', 'ft3', 'prog', 'tkint', 'rec'],
+  DEF: ['tkint', 'clr', 'rec', 'dw', 'aw', 'blk', 'pasa'],
+  GK: [],
+};
+function agg(rows) {
+  const t = { n: 0, st: 0, mins: 0, g: 0, a: 0, sh: 0, sot: 0, sv: 0, cc: 0, pts: 0, gf: 0, ga: 0, tn: 0, xm: {}, x: {} };
+  for (const k of PXM) { t.x[k] = 0; t.xm[k] = 0; }
+  for (const r of rows) {
+    t.n++; t.st += r.starter ? 1 : 0; t.mins += r.mins || 0; t.g += r.goals || 0; t.a += r.assists || 0; t.sh += r.shots || 0; t.sot += r.sot || 0; t.sv += r.saves || 0; t.cc += r.conc || 0;
+    if (r.home_score != null) { const home = r.team_id === r.home_id; const f = home ? r.home_score : r.away_score, g = home ? r.away_score : r.home_score; t.gf += f; t.ga += g; t.pts += f > g ? 3 : f === g ? 1 : 0; t.tn++; }
+    if (r.px) for (const k of PXM) if (r.px[k] != null) { t.x[k] += r.px[k]; t.xm[k] += r.mins || 0; }
+  }
+  return t;
+}
+// per-90 value of a catalogue metric; null when there is no data behind it
+function m90(t, key) {
+  const d = MET[key];
+  if (d.base) return t.mins >= 1 ? p90(d.base.reduce((s, k) => s + t[k], 0), t.mins) : null;
+  const mins = Math.min(...d.px.map(k => t.xm[k]));
+  return mins >= 1 ? p90(d.px.reduce((s, k) => s + t.x[k], 0), mins) : null;
+}
+function mMins(t, key) { const d = MET[key]; return d.base ? t.mins : Math.min(...d.px.map(k => t.xm[k])); }
+const pacc = t => t.xm.pas > 0 && t.x.pas > 0 ? t.x.pasa / t.x.pas : null;
+const svPct = t => (t.sv + t.cc) > 0 ? t.sv / (t.sv + t.cc) : null;
+// ratio of recent vs usual, shrunk toward 1 with 2 matches' worth of the usual rate so tiny samples don't swing it
+function shrunk(rv, rmins, uv) {
+  if (rv == null || uv == null) return null;
+  if (!(uv > 0)) return rv > 0 ? 1.5 : 1;
+  const n = rmins / 90;
+  return ((rv * n + uv * 2) / (n + 2)) / uv;
+}
+// average per-90 for regular players of each position group this season (cached 12h)
+async function norms(env) {
+  const cs = curSeason(), k = 'pxnorm:' + cs;
+  const c = await kvGet(env, k, 12 * HOUR);
+  if (c) return c;
+  const [b, x] = await Promise.all([
+    env.DB.prepare('SELECT pos, SUM(mins) mins, SUM(goals) g, SUM(assists) a, SUM(shots) sh, SUM(sot) sot, SUM(saves) sv, SUM(conc) cc FROM pstats WHERE kickoff>=? AND mins>0 AND pos IS NOT NULL GROUP BY pos').bind(seasonStart(cs)).all(),
+    env.DB.prepare('SELECT pos, ' + PXM.map(k => 'SUM(CASE WHEN ' + k + ' IS NOT NULL THEN mins ELSE 0 END) m_' + k + ', SUM(' + k + ') ' + k).join(', ') + ' FROM px WHERE season=? AND mins>0 AND pos IS NOT NULL GROUP BY pos').bind(cs).all(),
+  ]);
+  const G = {};
+  const g0 = () => { const t = { n: 0, st: 0, mins: 0, g: 0, a: 0, sh: 0, sot: 0, sv: 0, cc: 0, xm: {}, x: {} }; for (const kk of PXM) { t.x[kk] = 0; t.xm[kk] = 0; } return t; };
+  for (const r of b.results || []) { const t = G[posGroup(r.pos)] = G[posGroup(r.pos)] || g0(); for (const kk of ['mins', 'g', 'a', 'sh', 'sot', 'sv', 'cc']) t[kk] += r[kk] || 0; }
+  for (const r of x.results || []) { const t = G[posGroup(r.pos)] = G[posGroup(r.pos)] || g0(); for (const kk of PXM) { t.x[kk] += r[kk] || 0; t.xm[kk] += r['m_' + kk] || 0; } }
+  const out = {};
+  for (const [grp, t] of Object.entries(G)) {
+    const o = {};
+    for (const key of Object.keys(MET)) { const v = mMins(t, key) >= 900 ? m90(t, key) : null; if (v != null) o[key] = v; }
+    o.pacc = pacc(t); o.svp = svPct(t); o.gp90 = t.xm.gp > 0 ? p90(t.x.gp, t.xm.gp) : 0;
+    out[grp] = o;
+  }
+  await kvSet(env, k, out);
+  return out;
+}
+const L2 = x => Math.log2(clamp(x, 0.25, 4));
+// ----- percentiles vs every regular player in the same position group this season (cached 12h) -----
+const PCT_MIN = 450;
+const RADAR = {
+  FWD: ['g', 'xg', 'sh', 'sot', 'xa', 'kp', 'drb', 'tch'],
+  MID: ['ga', 'xa', 'kp', 'pasa', 'ft3', 'prog', 'tkint', 'rec'],
+  DEF: ['tkint', 'clr', 'rec', 'dw', 'aw', 'blk', 'pasa', 'pacc'],
+  GK: ['svp', 'sv', 'gp', 'cc'],
+};
+const PCT_EXTRA = { pacc: { zh: '传球成功率', en: 'Pass accuracy', pct: 1 }, svp: { zh: '扑救率', en: 'Save %', pct: 1 }, sv: { zh: '扑救', en: 'Saves' }, gp: { zh: '扑出的预期进球', en: 'Goals prevented' }, cc: { zh: '失球（越少越好）', en: 'Goals conceded (fewer is better)', low: 1 } };
+// value of a radar metric for an aggregate; null when the sample is too small to compare
+function pctVal(t, key) {
+  if (key === 'pacc') return t.xm.pas >= PCT_MIN ? pacc(t) : null;
+  if (key === 'svp') return t.mins >= PCT_MIN && (t.sv + t.cc) >= 10 ? svPct(t) : null;
+  if (key === 'sv') return t.mins >= PCT_MIN ? p90(t.sv, t.mins) : null;
+  if (key === 'cc') return t.mins >= PCT_MIN ? p90(t.cc, t.mins) : null;
+  if (key === 'gp') return t.xm.gp >= PCT_MIN ? p90(t.x.gp, t.xm.gp) : null;
+  return mMins(t, key) >= PCT_MIN ? m90(t, key) : null;
+}
+async function pctDists(env) {
+  const cs = curSeason(), k = 'pxdist:' + cs;
+  const c = await kvGet(env, k, 12 * HOUR);
+  if (c) return c;
+  const [b, x] = await Promise.all([
+    env.DB.prepare('SELECT player_id, pos, SUM(mins) mins, SUM(goals) g, SUM(assists) a, SUM(shots) sh, SUM(sot) sot, SUM(saves) sv, SUM(conc) cc FROM pstats WHERE kickoff>=? AND mins>0 GROUP BY player_id, pos').bind(seasonStart(cs)).all(),
+    env.DB.prepare('SELECT player_id, ' + PXM.map(kk => 'SUM(CASE WHEN ' + kk + ' IS NOT NULL THEN mins ELSE 0 END) m_' + kk + ', SUM(' + kk + ') ' + kk).join(', ') + ' FROM px WHERE season=? AND mins>0 GROUP BY player_id').bind(cs).all(),
+  ]);
+  const P = {};
+  const g0 = () => { const t = { mins: 0, g: 0, a: 0, sh: 0, sot: 0, sv: 0, cc: 0, xm: {}, x: {}, pm: {} }; for (const kk of PXM) { t.x[kk] = 0; t.xm[kk] = 0; } return t; };
+  for (const r of b.results || []) { const t = P[r.player_id] ??= g0(); for (const kk of ['mins', 'g', 'a', 'sh', 'sot', 'sv', 'cc']) t[kk] += r[kk] || 0; if (r.pos) t.pm[r.pos] = (t.pm[r.pos] || 0) + (r.mins || 0); }
+  for (const r of x.results || []) { const t = P[r.player_id]; if (!t) continue; for (const kk of PXM) { t.x[kk] += r[kk] || 0; t.xm[kk] += r['m_' + kk] || 0; } }
+  const out = {};
+  for (const t of Object.values(P)) {
+    const pos = Object.keys(t.pm).sort((p, q) => t.pm[q] - t.pm[p] || (p < q ? -1 : 1))[0]; if (!pos || t.mins < PCT_MIN) continue;
+    const grp = posGroup(pos), o = out[grp] ??= { n: 0 }; o.n++;
+    for (const key of RADAR[grp]) { const v = pctVal(t, key); if (v != null) (o[key] ??= []).push(+v.toFixed(4)); }
+  }
+  for (const o of Object.values(out)) for (const [key, a] of Object.entries(o)) if (Array.isArray(a)) a.sort((p, q) => p - q);
+  await kvSet(env, k, out);
+  return out;
+}
+// share of the pool below v (ties count half); flipped when fewer is better
+function pctOf(arr, v, low) {
+  let lo = 0, eq = 0; for (const x of arr) { if (x < v - 1e-9) lo++; else if (Math.abs(x - v) <= 1e-9) eq++; }
+  const p = (lo + eq / 2) / arr.length; return low ? 1 - p : p;
+}
+async function apiRating(env, id) {
+  const ck = 'rt2:' + id;
+  const cached = await kvGet(env, ck, 30 * MIN);
+  if (cached) return json(cached, 200, 300);
+  const cs = curSeason(), curStart = seasonStart(cs);
+  const [curR, oldR, oldP, pxR, prog, N] = await Promise.all([
+    env.DB.prepare(`SELECT p.match_id, p.team_id, p.tname, p.league, p.kickoff, p.name, p.pos, p.starter, p.mins, p.goals, p.assists, p.shots, p.sot, p.saves, p.conc,
+      m.home_id, m.away_id, m.home_score, m.away_score FROM pstats p JOIN matches m ON m.id=p.match_id WHERE p.player_id=? AND p.kickoff>=? ORDER BY p.kickoff`).bind(id, curStart).all(),
+    env.DB.prepare('SELECT match_id, season, league, team_id, pos, starter, mins, goals, assists, shots, sot, saves, conc FROM pold WHERE player_id=?').bind(id).all(),
+    env.DB.prepare('SELECT p.match_id, m.season, p.league, p.team_id, p.pos, p.starter, p.mins, p.goals, p.assists, p.shots, p.sot, p.saves, p.conc FROM pstats p JOIN matches m ON m.id=p.match_id WHERE p.player_id=? AND p.kickoff<?').bind(id, curStart).all(),
+    env.DB.prepare('SELECT match_id, ' + PXM.join(', ') + ' FROM px WHERE player_id=?').bind(id).all(),
+    kvGet(env, 'old:prog'),
+    norms(env),
+  ]);
+  const D = await pctDists(env);
+  const PX = {};
+  for (const r of pxR.results || []) PX[r.match_id] = r;
+  const cur = (curR.results || []).filter(r => r.mins > 0);
+  if (!cur.length) return json({ error: 'no data' }, 404);
+  for (const r of cur) r.px = PX[r.match_id] || null;
+  const last = cur[cur.length - 1];
+  const team = last.team_id;
+  const posCount = {};
+  for (const r of cur) if (r.pos) posCount[r.pos] = (posCount[r.pos] || 0) + (r.mins || 0);
+  const pos = Object.keys(posCount).sort((a, b) => posCount[b] - posCount[a] || (a < b ? -1 : 1))[0] || last.pos || '';
+  const grp = posGroup(pos);
+  const norm = N[grp] || {};
+  // past seasons: pold plus any old matches someone opened (stored in pstats)
+  const seen = new Set();
+  const past = [];
+  for (const r of [...(oldR.results || []), ...(oldP.results || [])]) { if (seen.has(r.match_id) || !(r.mins > 0)) continue; seen.add(r.match_id); r.px = PX[r.match_id] || null; past.push(r); }
+
+  const all = agg(cur);
+  const detailedMins = all.xm.tk || 0;
+  const detailed = detailedMins >= 270;
+  const recentRows = cur.slice(-5), restRows = cur.slice(0, -5);
+  const recent = agg(recentRows), rest = agg(restRows);
+  // usual level = earlier this season (or the whole season when that is too short)
+  const usual = rest.mins >= 450 ? rest : all;
+  const teamBase = rest.tn >= 3 ? rest : all;
+  const ppg = t => t.tn ? t.pts / t.tn : null;
+  const gaPer = t => t.tn ? t.ga / t.tn : null;
+
+  // ----- form: weighted change of each metric vs his usual level -----
+  const changes = [];
+  let mix = 0, wsum = 0;
+  const W = WEIGHTS[grp] || {};
+  for (const [key, w] of Object.entries(W)) {
+    const rv = m90(recent, key), uv = m90(usual, key);
+    if (rv == null || uv == null || mMins(recent, key) < 90) continue;
+    const r = shrunk(rv, mMins(recent, key), uv);
+    mix += w * L2(r); wsum += w;
+    changes.push({ k: key, zh: MET[key].zh, en: MET[key].en, recent: rv, usual: uv, ratio: rv / Math.max(uv, 1e-6) });
+  }
+  // the team's results count a little for everyone, and more for defenders and keepers
+  const rPpg = ppg(teamBase) ? ((recent.pts + ppg(teamBase) * 2) / (recent.tn + 2)) / Math.max(0.3, ppg(teamBase)) : 1;
+  const rGa = gaPer(teamBase) != null ? (gaPer(teamBase) + 0.3) / (((recent.ga + gaPer(teamBase) * 2) / (recent.tn + 2)) + 0.3) : 1;
+  if (grp === 'GK') {
+    const us = svPct(usual), rs = svPct(recent);
+    const rSv = us && rs != null ? ((recent.sv + us * 6) / (recent.sv + recent.cc + 6)) / us : 1;
+    const gpR = recent.xm.gp > 0 ? p90(recent.x.gp, recent.xm.gp) : null, gpU = usual.xm.gp > 0 ? p90(usual.x.gp, usual.xm.gp) : null;
+    mix = 0.45 * L2(rSv) + (gpR != null && gpU != null ? 0.35 * clamp(gpR - gpU, -1, 1) : 0) + 0.2 * L2(rGa); wsum = 1;
+  } else if (grp === 'DEF') { mix += 0.25 * L2(rGa) + 0.1 * L2(rPpg); wsum += 0.35; }
+  else { mix += 0.1 * L2(rPpg); wsum += 0.1; }
+  const enough = cur.length >= 4 && wsum > 0;
+  const formScore = enough ? Math.round(clamp(50 + 35 * mix / wsum, 5, 99)) : null;
+
+  // ----- level: this season per 90 vs the average regular player in his position -----
+  const strengths = [], weak = [];
+  let q = 0, qw = 0;
+  for (const [key, w] of Object.entries(W)) {
+    const v = m90(all, key), nv = norm[key];
+    if (v == null || !(nv > 0) || mMins(all, key) < 270) continue;
+    const r = v / nv;
+    q += w * L2(Math.min(r, 3)); qw += w;
+    const item = { k: key, zh: MET[key].zh, en: MET[key].en, v, norm: nv, ratio: r };
+    if (r >= 1.3) strengths.push(item); else if (r <= 0.7) weak.push(item);
+  }
+  const pa = pacc(all);
+  if (pa != null && norm.pacc && grp !== 'FWD') { const d = pa - norm.pacc; q += 0.1 * clamp(d * 10, -1, 1); qw += 0.1; if (d >= 0.04) strengths.push({ k: 'pacc', zh: '传球成功率', en: 'Pass accuracy', v: pa, norm: norm.pacc, pct: 1 }); if (d <= -0.06) weak.push({ k: 'pacc', zh: '传球成功率', en: 'Pass accuracy', v: pa, norm: norm.pacc, pct: 1 }); }
+  let levelScore = qw > 0 ? Math.round(clamp(50 + 45 * q / qw, 5, 99)) : null;
+  if (grp === 'GK') {
+    const sp = svPct(all), gp90 = all.xm.gp > 0 ? p90(all.x.gp, all.xm.gp) : null;
+    levelScore = sp == null ? null : Math.round(clamp(50 + 150 * (sp - (norm.svp || 0.68)) + (gp90 != null ? 60 * (gp90 - (norm.gp90 || 0)) : 0), 5, 99));
+  }
+  strengths.sort((a, b) => (b.ratio || 1) - (a.ratio || 1)); weak.sort((a, b) => (a.ratio || 1) - (b.ratio || 1));
+
+  // ----- team context this season -----
+  const tm = (await env.DB.prepare('SELECT id, kickoff, home_id, away_id, home_score, away_score FROM matches WHERE (home_id=? OR away_id=?) AND completed=1 AND kickoff>=? ORDER BY kickoff').bind(team, team, curStart).all()).results || [];
+  const res = m => { const home = m.home_id === team; const f = home ? m.home_score : m.away_score, g = home ? m.away_score : m.home_score; return { f, g, pts: f > g ? 3 : f === g ? 1 : 0 }; };
+  const tAgg = list => { const t = { n: 0, pts: 0, gf: 0, ga: 0 }; for (const m of list) { if (m.home_score == null) continue; const r = res(m); t.n++; t.pts += r.pts; t.gf += r.f; t.ga += r.g; } return t; };
+  const teamAll = tAgg(tm), teamRecent = tAgg(tm.slice(-5));
+  const started = new Set(cur.filter(r => r.starter).map(r => r.match_id));
+  const withT = tAgg(tm.filter(m => started.has(m.id))), withoutT = tAgg(tm.filter(m => !started.has(m.id)));
+
+  // ----- fit: coach trust, his part in the team's play, team with vs without him -----
+  const minsShare = teamAll.n ? clamp(all.mins / (teamAll.n * 90), 0, 1) : 0;
+  const sTrust = clamp(minsShare / 0.85, 0, 1);
+  let invShare = null, sRole;
+  if (grp === 'FWD' || grp === 'MID') { invShare = all.gf > 0 ? Math.min(1, (all.g + all.a) / all.gf) : 0; sRole = clamp(invShare / (grp === 'FWD' ? 0.4 : 0.22) * 0.75, 0, 1); }
+  else { const gpg = all.tn ? all.ga / all.tn : 1.4; sRole = clamp(1 - (gpg - 0.6) / 1.4, 0, 1); }
+  let sWW = null;
+  if (withoutT.n >= 3 && withT.n >= 3) sWW = clamp(0.5 + (withT.pts / withT.n - withoutT.pts / withoutT.n) / 1.5, 0, 1);
+  const fitScore = Math.round(100 * (sWW == null ? (0.5 * sTrust + 0.5 * sRole) : (0.35 * sTrust + 0.35 * sRole + 0.3 * sWW)));
+
+  // ----- career: per season, age, peak window -----
+  const bySeason = {};
+  for (const r of past) (bySeason[r.season] = bySeason[r.season] || []).push(r);
+  bySeason[cs] = cur;
+  const seasons = Object.keys(bySeason).map(Number).sort((a, b) => b - a).map(s => {
+    const t = agg(bySeason[s]);
+    return { s, n: t.n, st: t.st, mins: t.mins, g: t.g, a: t.a, sh: t.sh, sot: t.sot, sv: t.sv, cc: t.cc, tkint: m90(t, 'tkint'), pasa: m90(t, 'pasa'), xg: m90(t, 'xg'), _t: t };
+  });
+  const key = x => grp === 'GK' ? svPct(x._t) : grp === 'DEF' ? (x.tkint != null && x._t.xm.tk >= 900 ? x.tkint + (m90(x._t, 'clr') || 0) : null) : p90(x.g + x.a, x.mins);
+  const prevGood = seasons.filter(x => x.s < cs && x.mins >= 900 && key(x) != null);
+  const best = prevGood.length ? Math.max(...prevGood.map(key)) : null;
+  const curKey = key(seasons.find(x => x.s === cs));
+  const trend = best && curKey != null ? curKey / Math.max(best, 1e-6) : null;
+  for (const x of seasons) delete x._t;
+  const league = cur.slice().reverse().find(r => OLD_LEAGUES.includes(r.league))?.league || last.league;
+  let age = null;
+  try { const sq = await getSquad(env, league, team); age = sq?.players?.find(p => p.id === String(id))?.age || null; } catch (e) { }
+  const win = PEAK[grp];
+  const phase = age == null ? null : age < win[0] ? 'rising' : age <= win[1] ? 'peak' : 'late';
+  const oldDone = prog && prog.monthsLeft === 0 && prog.left === 0;
+  let career;
+  if (trend == null) career = oldDone || prevGood.length ? 'nohist' : 'pending';
+  else if (trend >= 0.9 && phase !== 'late') career = phase === 'rising' && trend >= 1.05 ? 'rising' : 'peak';
+  else if (trend >= 0.9) career = 'holding';
+  else if (phase === 'late') career = 'declining';
+  else career = 'below';
+
+  // ----- why: the main cause of a dip -----
+  const teamDown = teamAll.n >= 6 && teamRecent.n >= 3 && (teamRecent.pts / teamRecent.n) < (teamAll.pts / teamAll.n) * 0.75;
+  let cause = null;
+  const finishing = { xgR: null, gMinusXg: null };
+  if (recent.xm.xg >= 90 && usual.xm.xg >= 90) { finishing.xgR = m90(recent, 'xg') / Math.max(m90(usual, 'xg'), 1e-6); finishing.gMinusXg = recent.g - recent.x.xg; finishing.xg = recent.x.xg; }
+  if (formScore != null && formScore < 45) {
+    if (grp === 'FWD' || grp === 'MID') {
+      if (finishing.xgR != null) cause = finishing.xgR >= 0.85 && finishing.gMinusXg <= -0.8 ? 'finishing' : finishing.xgR < 0.85 ? 'chances' : 'involvement';
+      else { const rSh = shrunk(m90(recent, 'sh'), recent.mins, m90(usual, 'sh')) || 1; cause = rSh >= 0.85 ? 'finishing' : 'chances'; }
+    } else cause = 'team';
+  }
+  let verdict;
+  if (formScore == null) verdict = 'insufficient';
+  else if (formScore >= 65) verdict = 'hot';
+  else if (formScore >= 45) verdict = 'normal';
+  else if (career === 'declining') verdict = 'decline';
+  else verdict = 'dip';
+  changes.sort((a, b) => Math.abs(Math.log(b.ratio || 1)) - Math.abs(Math.log(a.ratio || 1)));
+  const tableKeys = TABLE[grp];
+  const table = tableKeys.map(k => ({ k, zh: MET[k].zh, en: MET[k].en, recent: m90(recent, k), usual: m90(usual, k), norm: norm[k] ?? null })).filter(r => r.recent != null || r.usual != null);
+  if (grp !== 'GK') table.push({ k: 'pacc', zh: '传球成功率', en: 'Pass accuracy', pct: 1, recent: pacc(recent), usual: pacc(usual), norm: norm.pacc ?? null });
+  if (grp === 'FWD' || grp === 'MID') table.push({ k: 'conv', zh: '射门转化率', en: 'Shot conversion', pct: 1, recent: recent.sh ? recent.g / recent.sh : null, usual: usual.sh ? usual.g / usual.sh : null, norm: null });
+  if (grp === 'GK') {
+    table.push({ k: 'svp', zh: '扑救率', en: 'Save %', pct: 1, recent: svPct(recent), usual: svPct(usual), norm: norm.svp ?? null });
+    table.push({ k: 'cc', zh: '失球', en: 'Goals conceded', recent: p90(recent.cc, recent.mins), usual: p90(usual.cc, usual.mins), norm: null });
+    table.push({ k: 'gp', zh: '扑出的预期进球', en: 'Goals prevented', recent: recent.xm.gp ? p90(recent.x.gp, recent.xm.gp) : null, usual: usual.xm.gp ? p90(usual.x.gp, usual.xm.gp) : null, norm: norm.gp90 ?? null });
+  }
+  table.push({ k: 'ppg', zh: '球队场均得分', en: 'Team points / game', raw: 1, recent: ppg(recent), usual: ppg(teamBase), norm: null });
+  // percentile in his position group (whole season so far; needs 450+ minutes, and a pool of 10+ players per metric)
+  let pctl = null;
+  if (all.mins >= PCT_MIN && D[grp]) {
+    const rows = [];
+    for (const key of RADAR[grp]) {
+      const v = pctVal(all, key), arr = D[grp][key];
+      if (v == null || !arr || arr.length < 10) continue;
+      const meta = MET[key] || PCT_EXTRA[key];
+      rows.push({ k: key, zh: meta.zh, en: meta.en, pct: meta.pct ? 1 : 0, low: PCT_EXTRA[key]?.low ? 1 : 0, v, p: Math.round(100 * pctOf(arr, +v.toFixed(4), PCT_EXTRA[key]?.low)), n: arr.length });
+    }
+    if (rows.length >= 3) pctl = { pool: D[grp].n, rows };
+  }
+  const out = {
+    id: String(id), name: last.name, team, tname: last.tname, pos, grp, age, window: win, phase, detailed, pctl,
+    form: { score: formScore, n: recent.n, st: recent.st },
+    level: { score: levelScore, strengths: strengths.slice(0, 3), weak: weak.slice(0, 3) },
+    changes: changes.filter(c => c.ratio <= 0.8 || c.ratio >= 1.25).slice(0, 3), finishing, cause, teamDown, team_recent: teamRecent, team_all: teamAll,
+    table,
+    fit: { score: fitScore, minsShare, invShare, with: withT, without: withoutT },
+    career: { state: career, trend, seasons },
+    verdict, prog: prog || null,
+  };
+  await kvSet(env, ck, out);
+  return json(out, 200, 300);
+}
+
+// ---------- team strength ----------
+// Attack/defence from goals (xG later), shrunk toward the league average by TM_K goals.
+// TM_K=6 was the best of 1..12 when backtested on 2026/27 top-5 league matches (log loss 0.988 vs 1.059 base rates, 1.106 table order).
+const TM_K = 3;
+// Team strength model (Maher-style Poisson with shrinkage toward league average).
+// ms: [{home_id, away_id, hg, ag}] finished league matches. k: prior strength in goals.
+function tmFit(ms, k = 4, it = 40) {
+  const T = {};
+  const t = id => T[id] ??= { id, n: 0, gf: 0, ga: 0, att: 1, def: 1 };
+  let H = 0, A = 0, W = 0;
+  // m.wt: weight of a match (last season's matches count less); m.old: not part of this season's games played
+  for (const m of ms) { const q = m.wt ?? 1; H += q * m.hg; A += q * m.ag; W += q; const h = t(m.home_id), a = t(m.away_id); if (!m.old) { h.n++; a.n++; } h.gf += q * m.hg; h.ga += q * m.ag; a.gf += q * m.ag; a.ga += q * m.hg; }
+  W = W || 1; H = Math.max(0.3, H / W); A = Math.max(0.3, A / W);
+  const L = Object.values(T);
+  for (let i = 0; i < it; i++) {
+    for (const x of L) x.ea = x.ed = 0;
+    for (const m of ms) { const h = T[m.home_id], a = T[m.away_id], q = m.wt ?? 1;
+      h.ea += q * H * a.def; a.ea += q * A * h.def;   // expected goals scored if att=1
+      h.ed += q * A * a.att; a.ed += q * H * h.att;   // expected goals conceded if def=1
+    }
+    for (const x of L) { x.att = (x.gf + k) / (x.ea + k); x.def = (x.ga + k) / (x.ed + k); }
+    const ma = L.reduce((s, x) => s + x.att, 0) / L.length, md = L.reduce((s, x) => s + x.def, 0) / L.length;
+    for (const x of L) { x.att /= ma; x.def /= md; }
+  }
+  return { H, A, T };
+}
+function tmPois(l, n = 10) { const p = []; let f = Math.exp(-l); for (let i = 0; i <= n; i++) { p.push(f); f *= l / (i + 1); } return p; }
+// P(home win, draw, away win) and expected goals for a fixture
+function tmProb(M, hid, aid) {
+  const h = M.T[hid] || { att: 1, def: 1 }, a = M.T[aid] || { att: 1, def: 1 };
+  const lh = M.H * h.att * a.def, la = M.A * a.att * h.def;
+  const ph = tmPois(lh), pa = tmPois(la); let w = 0, d = 0, l = 0;
+  for (let i = 0; i < ph.length; i++) for (let j = 0; j < pa.length; j++) { const p = ph[i] * pa[j]; if (i > j) w += p; else if (i === j) d += p; else l += p; }
+  const s = w + d + l; return { w: w / s, d: d / s, l: l / s, lh, la };
+}
+// strength vs a league-average opponent, half home half away: expected points per game
+function tmPpg(M, id) {
+  const avg = '__avg__'; const T2 = { ...M.T, [avg]: { att: 1, def: 1 } }; const M2 = { ...M, T: T2 };
+  const h = tmProb(M2, id, avg), a = tmProb(M2, avg, id);
+  return ((3 * h.w + h.d) + (3 * a.l + a.d)) / 2;
+}
+// Backtest: walk forward by matchday. ms sorted by kickoff, each {kickoff, home_id, away_id, hg, ag}.
+// Compares the model with two baselines: league base rates, and "higher in the table wins".
+function tmBacktest(ms, opts = {}) {
+  const k = opts.k ?? 4, minPlayed = opts.minPlayed ?? 40;
+  const R = { model: { ll: 0, br: 0, hit: 0 }, base: { ll: 0, br: 0, hit: 0 }, table: { ll: 0, br: 0, hit: 0 }, n: 0 };
+  const res = m => m.hg > m.ag ? 0 : m.hg === m.ag ? 1 : 2;
+  const add = (o, p, r) => { const q = Math.max(1e-6, p[r]); o.ll += -Math.log(q); o.br += p.reduce((s, x, i) => s + (x - (i === r ? 1 : 0)) ** 2, 0); const best = p.indexOf(Math.max(...p)); if (best === r) o.hit++; };
+  // group into rounds of ~matchweeks: a new block whenever a gap of >= 2 days appears
+  let i = 0;
+  while (i < ms.length) {
+    let j = i + 1; while (j < ms.length && (Date.parse(ms[j].kickoff) - Date.parse(ms[j - 1].kickoff)) < 2 * 864e5) j++;
+    if (i >= minPlayed) {
+      const past = ms.slice(0, i), M = tmFit(tmBlend(past, opts.w || 0).concat(opts.prior || []), k);
+      // base rates
+      const c = [0, 0, 0]; for (const m of past) c[res(m)]++; const bp = c.map(x => (x + 1) / (past.length + 3));
+      // table: ppg per team; favourite = higher ppg; probabilities from past favourite outcomes
+      const pp = {}; for (const m of past) { const r = res(m); for (const [id, pts] of [[m.home_id, [3, 1, 0][r]], [m.away_id, [0, 1, 3][r]]]) { const x = pp[id] ??= { p: 0, n: 0 }; x.p += pts; x.n++; } }
+      const ppg = id => pp[id] ? pp[id].p / pp[id].n : 1.35;
+      const fc = [0, 0, 0]; for (const m of past) { const hf = ppg(m.home_id) >= ppg(m.away_id); const r = res(m); fc[hf ? r : 2 - r]++; } // [fav win, draw, fav lose]
+      const fp = fc.map(x => (x + 1) / (past.length + 3));
+      for (const m of ms.slice(i, j)) {
+        const r = res(m), p = tmProb(M, m.home_id, m.away_id);
+        add(R.model, [p.w, p.d, p.l], r); add(R.base, bp, r);
+        const hf = ppg(m.home_id) >= ppg(m.away_id); add(R.table, hf ? fp : [fp[2], fp[1], fp[0]], r);
+        R.n++;
+      }
+    }
+    i = j;
+  }
+  for (const key of ['model', 'base', 'table']) { const o = R[key]; o.ll = +(o.ll / R.n).toFixed(4); o.br = +(o.br / R.n).toFixed(4); o.hit = +(o.hit / R.n).toFixed(3); }
+  return R;
+}
+
+// Team xG per finished match from ESPN team statistics (xG, set-play xG, xG on target). Newest first; old seasons follow once current is done.
+const XG_KEYS = ['expectedGoals', 'expectedGoalsSetPlay', 'expectedGoalsOnTarget', 'totalShots', 'touchesInOppBox', 'penAreaEntries', 'touches', 'ppda', 'possWonAtt3rd', 'attemptsIbox'];
+function xgStmt(env, id, h, a) {
+  const num = v => Number.isFinite(+v) && v !== null && v !== '' ? +(+v).toFixed(3) : null;
+  const hx = num(h.expectedGoals), ax = num(a.expectedGoals);
+  // ESPN leaves old seasons at zero: no usable xG when both sides are 0 and there were shots
+  const ok = hx != null && ax != null && (hx + ax > 0.05 || (+h.totalShots || 0) + (+a.totalShots || 0) === 0);
+  const ni = v => Number.isFinite(+v) && v !== null && v !== '' ? Math.round(+v) : null;
+  // box touches / entries only count when both sides have touches (old feeds answer zeros)
+  const tk = ni(h.touches) > 0 && ni(a.touches) > 0;
+  return env.DB.prepare('UPDATE matches SET hxg=?, axg=?, hxsp=?, axsp=?, hxot=?, axot=?, xgst=?, htib=?, atib=?, hpae=?, apae=?, htch=?, atch=?, hppda=?, appda=?, hpwa=?, apwa=?, hsib=?, asib=?, tv=? WHERE id=?')
+    .bind(ok ? hx : null, ok ? ax : null, ok ? num(h.expectedGoalsSetPlay) : null, ok ? num(a.expectedGoalsSetPlay) : null, ok ? num(h.expectedGoalsOnTarget) : null, ok ? num(a.expectedGoalsOnTarget) : null, ok ? 1 : 2,
+      tk ? ni(h.touchesInOppBox) : null, tk ? ni(a.touchesInOppBox) : null, tk ? ni(h.penAreaEntries) : null, tk ? ni(a.penAreaEntries) : null, tk ? ni(h.touches) : null, tk ? ni(a.touches) : null,
+      tk ? num(h.ppda) : null, tk ? num(a.ppda) : null, tk ? ni(h.possWonAtt3rd) : null, tk ? ni(a.possWonAtt3rd) : null, tk ? ni(h.attemptsIbox) : null, tk ? ni(a.attemptsIbox) : null, tk ? 1 : 2, id);
+}
+async function tickTeamXg(env) {
+  const q = (await env.DB.prepare('SELECT id, league, home_id, away_id, xgfail FROM matches WHERE xgst IS NULL AND completed=1 ORDER BY kickoff DESC LIMIT 2').all()).results || [];
+  const stmts = [];
+  for (const m of q) {
+    try {
+      const get = async tid => { const j = await espnCore(env, CORE + m.league + '/events/' + m.id + '/competitions/' + m.id + '/competitors/' + tid + '/statistics/0'); const o = {}; for (const c of j.splits?.categories || []) for (const x of c.stats || []) o[x.name] = x.value; return o; };
+      const [h, a] = await Promise.all([get(m.home_id), get(m.away_id)]);
+      stmts.push(xgStmt(env, m.id, h, a));
+    } catch (e) {
+      const f = (m.xgfail || 0) + (coreBlocked ? 0 : 1);
+      stmts.push(env.DB.prepare('UPDATE matches SET xgfail=?, xgst=? WHERE id=?').bind(f, f >= 5 ? 3 : null, m.id));
+    }
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+  return q.length;
+}
+// fit data: goals, or goals blended with xG (w = xG weight) where the match has xG for both sides
+const tmBlend = (ms, w) => !w ? ms : ms.map(m => m.hx == null ? m : { ...m, hg: (1 - w) * m.hg + w * m.hx, ag: (1 - w) * m.ag + w * m.ax });
+// Chosen by walk-forward backtests on 2026/27 (342 matches) and checked out of sample on 2017/18 against 538 and closing odds:
+// xG half, last season's matches at weight 0.4, shrinkage 3 goals. Log loss 0.952 vs 0.987 goals-only this season.
+const TM_XW = 0.5, TM_PRIOR = 0.4;
+// last season's league matches as a weak prior (promoted teams have none and start at league average)
+async function tmPrior(env, league, season) {
+  const k = 'tpr:' + league + ':' + season;
+  let c = await kvGet(env, k, DAY);
+  if (!c) {
+    const r = await env.DB.prepare('SELECT home_id, away_id, home_score hg, away_score ag FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL AND away_score IS NOT NULL').bind(league, season).all();
+    c = (r.results || []).map(m => [m.home_id, m.away_id, +m.hg, +m.ag]);
+    await kvSet(env, k, c);
+  }
+  return c.map(([home_id, away_id, hg, ag]) => ({ home_id, away_id, hg, ag, old: 1, wt: TM_PRIOR }));
+}
+// Everything the strength page and the "why the gap" breakdown share: matches, xG, prior, which model, the fit.
+async function tmBase(env, league) {
+  const season = curSeason();
+  const r = await env.DB.prepare('SELECT id, kickoff, home_id, home_name, away_id, away_name, home_score hg, away_score ag, hxg, axg, hxsp, axsp, hxot, axot FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL AND away_score IS NOT NULL ORDER BY kickoff').bind(league, season).all();
+  const ms = (r.results || []).map(m => {
+    const ok = m.hxg != null && m.axg != null;
+    return { id: String(m.id), kickoff: m.kickoff, home_id: m.home_id, home_name: m.home_name, away_id: m.away_id, away_name: m.away_name, hg: +m.hg, ag: +m.ag,
+      hx: ok ? +m.hxg : null, ax: ok ? +m.axg : null, hsp: ok ? m.hxsp : null, asp: ok ? m.axsp : null, hot: ok ? m.hxot : null, aot: ok ? m.axot : null };
+  });
+  const prior = await tmPrior(env, league, season - 1);
+  const xgN = ms.filter(m => m.hx != null).length, cov = ms.length ? xgN / ms.length : 0;
+  // backtests only change when a match finishes or new xG arrives
+  let bt = null, btx = null;
+  if (ms.length >= 60) {
+    const bk = 'tbt:' + league + ':' + ms.length + ':' + xgN + ':' + prior.length, cb = await kvGet(env, bk, 7 * DAY);
+    if (cb) ({ bt, btx } = cb);
+    else {
+      const o = { k: TM_K, minPlayed: Math.round(ms.length * 0.4), prior };
+      bt = tmBacktest(ms, o);
+      if (cov >= 0.8) btx = tmBacktest(ms, { ...o, w: TM_XW });
+      await kvSet(env, bk, { bt, btx });
+    }
+  }
+  const w = btx && btx.model.ll < bt.model.ll ? TM_XW : 0;
+  const M = tmFit(tmBlend(ms, w).concat(prior), TM_K);
+  // teams of this season only (the prior brings in relegated sides)
+  const cur = new Set(); for (const m of ms) { cur.add(m.home_id); cur.add(m.away_id); }
+  return { season, ms, prior, M, w, xgN, cov, bt, btx, cur };
+}
+
+// ---------- why points differ from the rating ----------
+// Evidence people already use for "lucky or good": chance quality (xG, or shots on target when xG is missing),
+// finishing and goalkeeping against the league norm, one-goal games, goals from the 85th minute on, penalties, red cards, own goals.
+const LATE_MIN = 85;
+function evMin(s) { const m = String(s || '').match(/(\d+)'?(?:\s*\+\s*(\d+))?/); return m ? { b: +m[1], x: m[2] ? +m[2] : 0 } : null; }
+// ev: [{t, m, team, so}] from the stored match detail. Own goals are tagged with the team that benefits (checked on 548 matches).
+function matchFacts(ev, hid, aid, hg, ag) {
+  const f = { goals: [], pen: [0, 0], pm: [0, 0], og: [0, 0], red: [], ok: false };
+  const side = t => t === hid ? 0 : t === aid ? 1 : -1;
+  for (const e of ev || []) {
+    if (e.so) continue;
+    const t = String(e.t || '').toLowerCase(), s = side(e.team), mm = evMin(e.m);
+    if (s < 0) continue;
+    if (t.includes('red card')) { f.red.push([s, mm ? mm.b + mm.x / 100 : null]); continue; }
+    if (t.startsWith('penalty') && !t.includes('scored')) { f.pm[s]++; continue; }
+    const og = t.includes('own goal'), pen = t.startsWith('penalty');
+    if (!(og || pen || t.startsWith('goal'))) continue;
+    if (og) f.og[s]++; if (pen) f.pen[s]++;
+    f.goals.push([s, mm ? mm.b : null, mm ? mm.x : 0]);
+  }
+  const n = [0, 0]; for (const g of f.goals) n[g[0]]++;
+  f.ok = n[0] === hg && n[1] === ag && f.goals.every(g => g[1] != null);
+  return f;
+}
+const ptsOf = (a, b) => a > b ? 3 : a === b ? 1 : 0;
+function pwdl(lh, la) { const ph = tmPois(lh, 12), pa = tmPois(la, 12); let w = 0, d = 0, l = 0; for (let i = 0; i < ph.length; i++) for (let j = 0; j < pa.length; j++) { const p = ph[i] * pa[j]; if (i > j) w += p; else if (i === j) d += p; else l += p; } const s = w + d + l; return [w / s, d / s, l / s]; }
+// ms: [{id, kickoff, home_id, away_id, hg, ag, hx, ax, ev, st}], M: fitted model, M0: same fit with almost no shrinkage
+function luckCompute(ms, M, M0) {
+  const num = v => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
+  // league norms
+  let G = 0, OG = 0, SOT = 0, nS = 0, X = 0, nX = 0, one = 0, sh = 0, SP = 0;
+  const rows = ms.map(m => {
+    const st = {}; for (const s of m.st || []) st[s.k] = s;
+    const hs = num(st.totalShots?.h), as = num(st.totalShots?.a), hst = num(st.shotsOnTarget?.h), ast = num(st.shotsOnTarget?.a);
+    const f = matchFacts(m.ev, m.home_id, m.away_id, m.hg, m.ag);
+    if (hst != null && ast != null) { G += m.hg + m.ag - f.og[0] - f.og[1]; OG += f.og[0] + f.og[1]; SOT += hst + ast; sh += (hs || 0) + (as || 0); nS++; }
+    if (m.hx != null) { X += m.hx + m.ax; nX++; SP += (m.hsp || 0) + (m.asp || 0); }
+    if (Math.abs(m.hg - m.ag) <= 1) one++;
+    return { m, hs, as, hst, ast, f };
+  });
+  const conv = SOT ? G / SOT : 0.3;
+  const T = {}, tm = id => T[id] ??= { id, gp: 0, pts: 0, xpts: 0, xpts0: 0, xc: 0, xcN: 0, xs: 0, gf: 0, ga: 0, ogf: 0, oga: 0, sh: 0, sha: 0, sot: 0, sota: 0, nS: 0, gS: 0, gaS: 0, xgf: 0, xga: 0, nX: 0, gX: 0, gaX: 0, spf: 0, spa: 0, otf: 0, ota: 0, nOT: 0, gOT: 0, gaOT: 0, one: [0, 0, 0], late: 0, nL: 0, pen: [0, 0], pm: [0, 0], red: [0, 0] };
+  const out = rows.map(({ m, hs, as, hst, ast, f }) => {
+    const p = tmProb(M, m.home_id, m.away_id), p0 = tmProb(M0, m.home_id, m.away_id);
+    // chance quality: xG if we have it, else shots on target x league conversion
+    let cx = null, xs = null;
+    if (m.hx != null) { cx = [m.hx, m.ax]; xs = 'xg'; } else if (hst != null && ast != null) { cx = [hst * conv, ast * conv]; xs = 'sot'; }
+    const cp = cx ? pwdl(cx[0], cx[1]) : null;
+    // score at the end of the 84th minute
+    let late = null;
+    if (f.ok) { const s = [0, 0]; for (const g of f.goals) if (g[1] < LATE_MIN) s[g[0]]++; late = s; }
+    for (const [id, i] of [[m.home_id, 0], [m.away_id, 1]]) {
+      const t = tm(id), gf = i ? m.ag : m.hg, ga = i ? m.hg : m.ag, o = 1 - i;
+      const P = ptsOf(gf, ga), e = i ? 3 * p.l + p.d : 3 * p.w + p.d, e0 = i ? 3 * p0.l + p0.d : 3 * p0.w + p0.d;
+      t.gp++; t.pts += P; t.xpts += e; t.xpts0 += e0; t.gf += gf; t.ga += ga; t.ogf += f.og[i]; t.oga += f.og[o];
+      if (cp) { t.xc += i ? 3 * cp[2] + cp[1] : 3 * cp[0] + cp[1]; t.xcN++; if (xs === 'xg') t.xs++; }
+      if (hst != null && ast != null) { t.sh += (i ? as : hs) || 0; t.sha += (i ? hs : as) || 0; t.sot += i ? ast : hst; t.sota += i ? hst : ast; t.nS++; t.gS += gf - f.og[i]; t.gaS += ga - f.og[o]; }
+      if (m.hx != null) { t.xgf += i ? m.ax : m.hx; t.xga += i ? m.hx : m.ax; t.nX++; t.gX += gf - f.og[i]; t.gaX += ga - f.og[o]; t.spf += (i ? m.asp : m.hsp) || 0; t.spa += (i ? m.hsp : m.asp) || 0; }
+      // xG on target: what the shots that hit the target were worth; goals above it = finishing past the keeper, below it on the other side = goalkeeping
+      if (m.hot != null && m.aot != null) { t.otf += i ? m.aot : m.hot; t.ota += i ? m.hot : m.aot; t.nOT++; t.gOT += gf - f.og[i]; t.gaOT += ga - f.og[o]; }
+      if (Math.abs(gf - ga) <= 1) t.one[gf > ga ? 0 : gf === ga ? 1 : 2]++;
+      if (late) { t.late += P - ptsOf(late[i], late[o]); t.nL++; }
+      t.pen[0] += f.pen[i]; t.pen[1] += f.pen[o]; t.pm[0] += f.pm[i]; t.pm[1] += f.pm[o];
+      for (const r of f.red) t.red[r[0] === i ? 1 : 0]++;
+    }
+    const r3 = x => +x.toFixed(3), r2 = x => x == null ? null : +x.toFixed(2);
+    return { id: m.id, d: m.kickoff, h: m.home_id, a: m.away_id, hg: m.hg, ag: m.ag, p: [r3(p.w), r3(p.d), r3(p.l)],
+      s: [hs, as], sot: [hst, ast], cx: cx ? cx.map(r2) : null, xs, cp: cp ? cp.map(r3) : null,
+      late, pen: f.pen, pm: f.pm, og: f.og, red: f.red };
+  });
+  const teams = Object.values(T).map(t => {
+    const r1 = x => +x.toFixed(1), r3 = x => +x.toFixed(3);
+    return { id: t.id, gp: t.gp, pts: t.pts, xpts: r1(t.xpts), diff: r1(t.pts - t.xpts), shrink: r1((t.pts - t.xpts) - (t.pts - t.xpts0)),
+      xc: t.xcN ? r1(t.xc) : null, xcN: t.xcN, xs: t.xs, gf: t.gf, ga: t.ga, ogf: t.ogf, oga: t.oga,
+      nS: t.nS, sh: t.sh, sha: t.sha, sot: t.sot, sota: t.sota,
+      // finishing: own goals (not own goals) per shot on target; keeping: share of shots on target faced that did not go in
+      conv: t.sot ? r3(t.gS / t.sot) : null, save: t.sota ? r3(1 - t.gaS / t.sota) : null,
+      gAbove: t.nS ? r1(t.gS - t.sot * conv) : null, gSaved: t.nS ? r1(t.sota * conv - t.gaS) : null,
+      nX: t.nX, xgf: r1(t.xgf), xga: r1(t.xga), gAboveX: t.nX ? r1(t.gX - t.xgf) : null, gSavedX: t.nX ? r1(t.xga - t.gaX) : null,
+      spf: r1(t.spf), spa: r1(t.spa), nOT: t.nOT, otf: r1(t.otf), ota: r1(t.ota), shotQ: t.nOT ? r1(t.otf - t.xgf) : null, finOT: t.nOT ? r1(t.gOT - t.otf) : null, keepOT: t.nOT ? r1(t.ota - t.gaOT) : null,
+      one: t.one, late: t.late, nL: t.nL, pen: t.pen, pm: t.pm, red: t.red };
+  }).sort((a, b) => b.diff - a.diff);
+  const n = ms.length || 1;
+  return { n: ms.length, late: LATE_MIN, norms: { conv: +conv.toFixed(3), sotPg: nS ? +(SOT / nS / 2).toFixed(2) : null, shPg: nS ? +(sh / nS / 2).toFixed(2) : null, xgPg: nX ? +(X / nX / 2).toFixed(2) : null, spPg: nX ? +(SP / nX / 2).toFixed(2) : null, nX, nS, one: +(one / n).toFixed(3) }, teams, matches: out };
+}
+async function savePreds(env, league, now) {
+  const r = await apiTeamRating(env, league);
+  if (!r.fix || !r.fix.length) return;
+  const soon = (await env.DB.prepare('SELECT id FROM matches WHERE league=? AND completed=0 AND kickoff>? AND kickoff<?').bind(league, iso(now), iso(now + 2 * DAY)).all()).results || [];
+  const ids = new Set(soon.map(x => String(x.id)));
+  const rows = r.fix.filter(f => ids.has(f[0])).map(f => '(' + [f[0], league, f[3], f[4], now].map(lit).join(',') + ')');
+  if (rows.length) await env.DB.prepare('INSERT OR REPLACE INTO pred(match_id, league, pw, pd, t) VALUES ' + rows.join(',')).run();
+}
+// what the model would have said before each match, using only the matches played on earlier days
+function tmWalk(ms, w, prior = [], minPast = prior.length ? 0 : 20) {
+  const out = {}; let fit = null, upTo = -1;
+  const day = m => String(m.kickoff).slice(0, 10);
+  for (let i = 0; i < ms.length; i++) {
+    let j = 0; while (j < ms.length && day(ms[j]) < day(ms[i])) j++;
+    if (j < minPast) continue;
+    if (j !== upTo) { fit = tmFit(tmBlend(ms.slice(0, j), w).concat(prior), TM_K); upTo = j; }
+    const p = tmProb(fit, ms[i].home_id, ms[i].away_id); out[ms[i].id] = [+p.w.toFixed(3), +p.d.toFixed(3), +p.l.toFixed(3)];
+  }
+  return out;
+}
+async function apiTeamLuck(env, league) {
+  const k = 'tl3:' + league;
+  const c = await kvGet(env, k, HOUR);
+  if (c) return c;
+  const B = await tmBase(env, league);
+  const r = await env.DB.prepare("SELECT id, json_extract(detail, '$.events') ev, json_extract(detail, '$.stats') st FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL AND away_score IS NOT NULL").bind(league, B.season).all();
+  const D = {}; for (const x of r.results || []) { try { D[x.id] = { ev: x.ev ? JSON.parse(x.ev) : [], st: x.st ? JSON.parse(x.st) : [] }; } catch (e) { /* skip */ } }
+  const ms = B.ms.map(m => ({ ...m, ...(D[m.id] || { ev: [], st: [] }) }));
+  // same data with no prior and almost no shrinkage: the difference is how much the model's caution moved each team
+  const M0 = tmFit(tmBlend(B.ms, B.w), 0.5);
+  const L = luckCompute(ms, B.M, M0);
+  // honest pre-match view: walk-forward chances (no later results used), and the chances actually stored before kickoff where we have them
+  const wk = 'twf:' + league + ':' + B.ms.length + ':' + B.xgN + ':' + B.w + ':' + B.prior.length;
+  let WF = await kvGet(env, wk, 7 * DAY);
+  if (!WF) { WF = tmWalk(B.ms, B.w, B.prior); await kvSet(env, wk, WF); }
+  let PR = {};
+  try { const pr = await env.DB.prepare('SELECT match_id, pw, pd FROM pred WHERE league=?').bind(league).all(); for (const x of pr.results || []) PR[x.match_id] = [x.pw, x.pd, +Math.max(0, 1 - x.pw - x.pd).toFixed(3)]; } catch (e) { /* optional */ }
+  for (const m of L.matches) { m.wf = WF[m.id] || null; m.pre = PR[m.id] || null; }
+  for (const t of L.teams) {
+    let x = 0, p = 0, n = 0;
+    for (const m of L.matches) { if (!m.wf || (m.h !== t.id && m.a !== t.id)) continue; const h = m.h === t.id, gf = h ? m.hg : m.ag, ga = h ? m.ag : m.hg; x += 3 * (h ? m.wf[0] : m.wf[2]) + m.wf[1]; p += ptsOf(gf, ga); n++; }
+    t.wf = { n, pts: p, xpts: +x.toFixed(1), diff: +(p - x).toFixed(1) };
+  }
+  const names = {}; for (const m of B.ms) { names[m.home_id] = m.home_name; names[m.away_id] = m.away_name; }
+  for (const t of L.teams) t.name = names[t.id];
+  // what the page needs to replay the season from the model itself (how big a gap chance alone produces)
+  const model = { H: +B.M.H.toFixed(4), A: +B.M.A.toFixed(4), k: TM_K, w: B.w, wp: TM_PRIOR, T: Object.fromEntries(Object.values(B.M.T).map(t => [t.id, [+t.att.toFixed(4), +t.def.toFixed(4)]])),
+    // last season's matches, which every refit in the replay includes exactly like the real fit
+    pm: B.prior.map(m => [m.home_id, m.away_id, m.hg, m.ag]) };
+  const out = { league, season: B.season, w: B.w, ...L, model };
+  await kvSet(env, k, out);
+  return out;
+}
+
+async function predictionAuditLeague(env, league) {
+  const currentSeason = curSeason();
+  const key = 'pa4:' + currentSeason + ':' + league;
+  const cached = await kvGet(env, key, 5 * MIN);
+  if (cached) return cached;
+  const { results = [] } = await env.DB.prepare(`
+    SELECT m.id, m.season, m.kickoff, m.home_id, m.home_name, m.away_id, m.away_name,
+           m.home_score hg, m.away_score ag, CASE WHEN m.hxg IS NOT NULL AND m.axg IS NOT NULL THEN m.hxg END hx,
+           CASE WHEN m.hxg IS NOT NULL AND m.axg IS NOT NULL THEN m.axg END ax, p.pw, p.pd, p.t saved
+    FROM matches m
+    LEFT JOIN pred p ON p.match_id=m.id AND p.league=m.league
+    WHERE m.league=? AND m.completed=1 AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
+    ORDER BY m.kickoff, m.id
+  `).bind(league).all();
+
+  const first = await env.DB.prepare(`
+    SELECT MIN(p.t) AS t FROM pred p JOIN matches m ON m.id=p.match_id AND m.league=p.league
+    WHERE p.league=? AND p.t>0 AND p.t<ROUND((julianday(m.kickoff)-2440587.5)*86400000)
+      AND p.pw BETWEEN 0 AND 1 AND p.pd BETWEEN 0 AND 1 AND p.pw+p.pd<=1.000000001
+  `).bind(league).first();
+  const cutoff = first?.t ?? Infinity;
+  const history = results.filter(m => m.season === currentSeason && Date.parse(m.kickoff) < cutoff);
+  let replay = {};
+  if (history.length) {
+    const prior = results.filter(m => m.season === currentSeason - 1 && m.kickoff < history[0].kickoff)
+      .map(m => ({ home_id: m.home_id, away_id: m.away_id, hg: m.hg, ag: m.ag, old: 1, wt: TM_PRIOR }));
+    const replayKey = 'paw2:' + currentSeason + ':' + league;
+    // 回测参数用本赛季数据选定，命中率可能略偏高。
+    const xgWeight = league === 'esp.1' ? 0 : TM_XW;
+    const inputs = JSON.stringify([xgWeight, prior, history.map(m => [m.id, m.kickoff, m.home_id, m.away_id, m.hg, m.ag, m.hx, m.ax])]);
+    const stored = await kvGet(env, replayKey);
+    if (stored?.inputs === inputs) replay = stored.probs;
+    else {
+      replay = tmWalk(history, xgWeight, prior);
+      await kvSet(env, replayKey, { inputs, probs: replay });
+    }
+  }
+
+  const summary = { n: 0, model: 0, table: 0, modelBrierSum: 0, tableBrierSum: 0, baseBrierSum: 0 };
+  const outcomes = [0, 0, 0]; // All earlier UTC matchdays in this league, including prior seasons.
+  const matches = [];
+  const standings = new Map();
+  function seasonTable(season) {
+    if (!standings.has(season)) standings.set(season, new Map());
+    return standings.get(season);
+  }
+  const ppg = record => record ? record.pts / record.played : 1.35;
+  for (let start = 0; start < results.length;) {
+    const day = results[start].kickoff.slice(0, 10);
+    const played = outcomes[0] + outcomes[1] + outcomes[2];
+    const baseline = outcomes.map(count => played ? count / played : 1 / 3);
+    let end = start;
+    // Read the table before the UTC matchday, then apply the entire day's results.
+    while (end < results.length && results[end].kickoff.startsWith(day)) {
+      const m = results[end++];
+      const live = Number.isFinite(m.saved) && m.saved > 0 && m.saved < Date.parse(m.kickoff)
+        && Number.isFinite(m.pw) && Number.isFinite(m.pd) && m.pw >= 0 && m.pd >= 0 && m.pw + m.pd <= 1 + 1e-9;
+      const forecast = live ? [m.pw, m.pd] : replay[m.id];
+      if (!forecast) continue;
+      const win = Math.round(1000 * forecast[0]), draw = Math.round(1000 * forecast[1]);
+      const probs = [win, draw, 1000 - win - draw];
+      const outcome = m.hg > m.ag ? 0 : m.hg === m.ag ? 1 : 2;
+      const model = probs.indexOf(Math.max(...probs));
+      const teams = seasonTable(m.season);
+      const table = ppg(teams.get(m.home_id)) >= ppg(teams.get(m.away_id)) ? 0 : 2;
+      summary.n++;
+      summary.model += Number(model === outcome);
+      summary.table += Number(table === outcome);
+      for (let k = 0; k < 3; k++) {
+        const actual = Number(k === outcome);
+        summary.modelBrierSum += (probs[k] / 1000 - actual) ** 2;
+        summary.baseBrierSum += (baseline[k] - actual) ** 2;
+      }
+      summary.tableBrierSum += table === outcome ? 0 : 2;
+      matches.push([m.id, m.kickoff, m.home_id, m.away_id, m.home_name, m.away_name, m.hg, m.ag, probs, live ? 'live' : 'backtest']);
+    }
+    for (let i = start; i < end; i++) {
+      const m = results[i];
+      outcomes[m.hg > m.ag ? 0 : m.hg === m.ag ? 1 : 2]++;
+      const teams = seasonTable(m.season);
+      for (const [id, pts] of [[m.home_id, ptsOf(m.hg, m.ag)], [m.away_id, ptsOf(m.ag, m.hg)]]) {
+        if (!teams.has(id)) teams.set(id, { pts: 0, played: 0 });
+        const record = teams.get(id);
+        record.pts += pts;
+        record.played++;
+      }
+    }
+    start = end;
+  }
+  const out = { summary, matches };
+  // Bound cached payloads as the archive grows. The response can still include the complete history.
+  if (matches.length <= 2500) await kvSet(env, key, out);
+  return out;
+}
+
+async function apiPredictionAudit(env, league) {
+  const keys = LEAGUES.filter(l => !l[2]).map(l => l[0]);
+  const data = await Promise.all(keys.map(key => predictionAuditLeague(env, key)));
+  const leagues = Object.fromEntries(keys.map((key, i) => [key, data[i].summary]));
+  return { leagues, matches: data[keys.indexOf(league)].matches };
+}
+
+function leaguePer(ms) {
+  const draws = ms.filter(m => m.hg === m.ag).length;
+  return ms.length ? (3 * ms.length - draws) / (2 * ms.length) : 1.35;
+}
+
+// Rank before rounding, exactly as on the strength table.
+function scaleRatings(teams, per) {
+  teams.sort((a, b) => b.ppg - a.ppg || b.pts - a.pts);
+  const avg = teams.length ? teams.reduce((s, t) => s + t.ppg, 0) / teams.length : per;
+  teams.forEach((t, i) => { t.ppg = +(t.ppg * per / avg).toFixed(2); t.rank = i + 1; });
+}
+
+function teamTrend(B, ids, names) {
+  const { ms, prior, w, season } = B, per = leaguePer(ms);
+  const pts = [], teams = {}, points = {};
+  for (const id of ids) { teams[id] = { name: names[id], r: [] }; points[id] = 0; }
+  function append(M, end) {
+    const rows = ids.map(id => {
+      const side = M.T[id] || { att: 1, def: 1 };
+      return { id, pts: points[id], ppg: tmPpg(M, id), att: Math.round(100 * side.att), def: Math.round(100 / side.def) };
+    });
+    scaleRatings(rows, per);
+    for (const t of rows) teams[t.id].r.push([t.ppg, t.att, t.def, t.rank]);
+    pts.push({ d: end ? ms[end - 1].kickoff.slice(0, 10) : null, n: end });
+  }
+  append(ms.length ? tmFit(prior, TM_K) : B.M, 0);
+  const blended = tmBlend(ms, w);
+  for (let i = 0; i < ms.length;) {
+    const m = ms[i++];
+    points[m.home_id] += ptsOf(m.hg, m.ag);
+    points[m.away_id] += ptsOf(m.ag, m.hg);
+    if (i === ms.length) append(B.M, i);
+    else if (Date.parse(ms[i].kickoff) - Date.parse(m.kickoff) >= 2 * DAY)
+      append(tmFit(blended.slice(0, i).concat(prior), TM_K), i);
+  }
+  return { season, per: +per.toFixed(3), pts, teams };
+}
+
+async function apiTeamTrend(env, league) {
+  const outer = 'tt1:' + league;
+  const cached = await kvGet(env, outer, HOUR);
+  if (cached) return cached;
+  const B = await tmBase(env, league);
+  const left = (await env.DB.prepare('SELECT home_id, home_name, away_id, away_name FROM matches WHERE league=? AND season=? AND completed=0').bind(league, B.season).all()).results || [];
+  const names = {};
+  for (const m of left.concat(B.ms)) { names[m.home_id] = m.home_name; names[m.away_id] = m.away_name; }
+  const ids = Object.keys(names);
+  const key = ['ttw1', league, B.season, B.ms.length, B.xgN, B.w, B.prior.length, ids.join(',')].join(':');
+  let out = await kvGet(env, key, 7 * DAY);
+  if (!out) {
+    out = { league, ...teamTrend(B, ids, names) };
+    await kvSet(env, key, out);
+  }
+  await kvSet(env, outer, out);
+  return out;
+}
+async function apiTeamRating(env, league) {
+  const k = 'tr7:' + league;
+  const c = await kvGet(env, k, HOUR);
+  if (c) return c;
+  const { season, ms, M, w, xgN, cov, bt: bt0, btx, cur, prior } = await tmBase(env, league);
+  const left = (await env.DB.prepare('SELECT id, kickoff, home_id, home_name, home_abbr, away_id, away_name, away_abbr FROM matches WHERE league=? AND season=? AND completed=0 ORDER BY kickoff').bind(league, season).all()).results || [];
+  const names = {};
+  for (const m of left) { names[m.home_id] ??= m.home_name; names[m.away_id] ??= m.away_name; }
+  for (const m of ms) { names[m.home_id] = m.home_name; names[m.away_id] = m.away_name; }
+  for (const m of left) { cur.add(m.home_id); cur.add(m.away_id); }
+  const enough = ms.length >= 40, fixtures = [], abbr = {};
+  const againstAvg = {};
+  const byTeam = {};
+  if (enough) {
+    for (const id of cur) {
+      const home = tmProb(M, id, '__avg__'), away = tmProb(M, '__avg__', id);
+      againstAvg[id] = [3 * away.l + away.d, 3 * home.w + home.d];
+      byTeam[id] = [];
+    }
+    for (const m of left) {
+      const h = m.home_id, a = m.away_id, p = tmProb(M, h, a);
+      abbr[h] = m.home_abbr || names[h]; abbr[a] = m.away_abbr || names[a];
+      const home = againstAvg[h][1] - (3 * p.w + p.d), away = againstAvg[a][0] - (3 * p.l + p.d);
+      const round = x => +x.toFixed(3);
+      const row = [String(m.id), h, a, m.kickoff, round(p.w), round(p.d), round(p.l), home, away];
+      fixtures.push(row);
+      byTeam[h].push(row); byTeam[a].push(row);
+    }
+  }
+  const teams = Object.values(M.T).filter(t => cur.has(t.id)).map(t => {
+    let playedBase = 0, pts = 0, xpts = 0, gf = 0, ga = 0;
+    for (const m of ms) {
+      if (m.home_id !== t.id && m.away_id !== t.id) continue;
+      const p = tmProb(M, m.home_id, m.away_id), h = m.home_id === t.id, res = m.hg > m.ag ? 0 : m.hg === m.ag ? 1 : 2;
+      if (enough) playedBase += againstAvg[t.id][Number(h)];
+      xpts += h ? 3 * p.w + p.d : 3 * p.l + p.d; pts += h ? [3, 1, 0][res] : [0, 1, 3][res];
+      gf += h ? m.hg : m.ag; ga += h ? m.ag : m.hg; // real goals (the fit may use goals blended with xG)
+    }
+    // projection: points so far + expected points from each remaining fixture.
+    // Every fixture hands out 3 - P(draw) <= 3 points in total, so the league total can never exceed what is available.
+    let proj = pts, rem = 0;
+    for (const m of left) {
+      if (m.home_id !== t.id && m.away_id !== t.id) continue;
+      const p = tmProb(M, m.home_id, m.away_id); proj += m.home_id === t.id ? 3 * p.w + p.d : 3 * p.l + p.d; rem++;
+    }
+    const schedule = enough ? byTeam[t.id] : [];
+    const diff = row => row[row[1] === t.id ? 7 : 8];
+    const sum = schedule.reduce((n, row) => n + diff(row), 0);
+    const five = schedule.slice(0, 5);
+    const next5 = five.map(([id,h,a,date,w,d,l]) => h === t.id ? [id,a,1,date,w,d,l] : [id,h,0,date,l,d,w]);
+    return { sosLeft: rem && enough ? +(sum/rem).toFixed(2) : null,
+      sosLeftTot: enough ? +sum.toFixed(1) : null,
+      sosNext5: five.length ? +(five.reduce((n,row)=>n+diff(row),0)/five.length).toFixed(2) : null,
+      sosPlayed: enough && t.n ? +((playedBase-xpts)/t.n).toFixed(2) : null,
+      oppLeft: null, next5: enough ? next5 : null, id: t.id, name: names[t.id], gp: t.n, gf, ga, att: Math.round(100 * t.att), def: Math.round(100 / t.def), ppg: tmPpg(M, t.id), pts, xpts: +xpts.toFixed(1), diff: +(pts - xpts).toFixed(1), left: rem, proj: +proj.toFixed(1) };
+  });
+  const per = leaguePer(ms);
+  scaleRatings(teams, per);
+  const ratings = new Map(teams.map(t => [t.id,t.ppg]));
+  for (const t of teams) {
+    if (!enough || !t.left) continue;
+    const opponents = byTeam[t.id].map(f => ratings.get(f[1] === t.id ? f[2] : f[1]));
+    if (opponents.every(Number.isFinite)) t.oppLeft = +(opponents.reduce((a,b)=>a+b,0)/t.left).toFixed(2);
+  }
+  const bt = w ? btx : bt0;
+  const projTotal = teams.reduce((s, t) => s + t.proj, 0), allGames = ms.length + left.length;
+  const out = { league, season, sosFixtures: enough ? fixtures.map(row => [...row.slice(0, 7), +row[7].toFixed(3), +row[8].toFixed(3)]) : null, abbr, matches: ms.length, left: left.length, source: w ? 'blend' : 'goals', xgW: w, xgN, xgCov: +cov.toFixed(3), prior: prior.length, priorW: TM_PRIOR,
+    // both models' backtests, so the page can show why this one is used
+    bt2: bt0 ? { goals: { ll: bt0.model.ll, hit: bt0.model.hit }, blend: btx ? { ll: btx.model.ll, hit: btx.model.hit, w: TM_XW } : null } : null, home: +M.H.toFixed(2), away: +M.A.toFixed(2), perGame: +per.toFixed(3),
+    totals: { pts: teams.reduce((s, t) => s + t.pts, 0), proj: Math.round(projTotal), max: 3 * allGames }, teams, backtest: bt,
+    // remaining fixtures with model probabilities [id, home, away, P(home win), P(draw)]; the page runs the season simulation from these
+    // (only once 40+ matches are in: before that the ratings are mostly noise)
+    fix: fixtures.map(([id,h,a,date,w,d]) => [id,h,a,w,d]) };
+  await kvSet(env, k, out);
+  return out;
+}
+// ---------- owner's browser fill ----------
+// ESPN's core API refuses requests from Cloudflare (403 for every header variant) but answers browsers.
+// The owner's browser (key in localStorage 'fillk') fetches player and team stats and posts them here.
+
+// ======================= v20 features =======================
+// ---------- shots, closing odds and team-style numbers from the ESPN summary ----------
+// shot flags: 1 goal, 2 header, 4 penalty, 8 set piece, 16 own goal, 32 on target, 64 blocked, 128 woodwork
+const SHOT_RE = /^(shot-|goal|penalty---(scored|saved|missed)|own-goal)/;
+function parseShots(s, teams) {
+  const names = {};
+  for (const side of ['home', 'away']) if (teams[side]?.name) names[teams[side].name] = side === 'home' ? 0 : 1;
+  for (const c of s.header?.competitions?.[0]?.competitors || []) { const nm = c.team?.displayName; if (nm && !(nm in names)) names[nm] = c.homeAway === 'away' ? 1 : 0; }
+  const out = [];
+  for (const c of s.commentary || []) {
+    const p = c.play || {}, ty = p.type?.type || '';
+    if (!SHOT_RE.test(ty) || (p.period?.number || 0) >= 5) continue; // period 5 = shoot-out
+    let side = names[p.team?.displayName];
+    if (side == null) continue;
+    const text = String(c.text || p.text || '');
+    let f = 0;
+    if (/^goal|^penalty---scored|^own-goal/.test(ty)) f |= 1;
+    if (/header/i.test(ty) || /\bheader\b/i.test(text)) f |= 2;
+    if (/^penalty/.test(ty)) f |= 4;
+    else if (/corner|free kick|set piece|throw in/i.test(text)) f |= 8;
+    // ESPN tags an own goal with the team that benefits (checked on 70 matches: goals per side = score)
+    if (ty === 'own-goal') f |= 16;
+    if (ty === 'shot-on-target' || ty === 'penalty---saved') f |= 32;
+    if (ty === 'shot-blocked') f |= 64;
+    if (ty === 'shot-hit-woodwork') f |= 128;
+    const mm = evMin(c.time?.displayValue || p.clock?.displayValue);
+    const x = Number.isFinite(p.fieldPositionX) ? +p.fieldPositionX : null, y = Number.isFinite(p.fieldPositionY) ? +p.fieldPositionY : null;
+    const who = p.participants?.[0]?.athlete?.displayName || '';
+    out.push([mm ? mm.b + mm.x : 0, side, x, y, f, who, p.period?.number || 0]);
+  }
+  out.sort((a, b) => a[6] - b[6] || a[0] - b[0]);
+  // v21 keeps the period (index 6) so stoppage time of the first half stays in the first half
+  return out;
+}
+// v21: fouls / fouls won / offsides per player with minute and period, for the first-half vs second-half split
+function parseActs(s) {
+  const out = [];
+  for (const c of s.commentary || []) {
+    const p = c.play || {}, per = p.period?.number || 0;
+    if (per < 1 || per > 4) continue;
+    const text = String(c.text || p.text || ''), mm = evMin(c.time?.displayValue || p.clock?.displayValue), min = mm ? mm.b + mm.x : 0;
+    let r;
+    if ((r = text.match(/^Foul by (.+?) \(/))) out.push([min, per, 1, r[1]]);
+    else if ((r = text.match(/^(.+?) \([^)]*\) wins a free kick/))) out.push([min, per, 2, r[1]]);
+    else if ((r = text.match(/\. (.+?) is caught offside/))) out.push([min, per, 3, r[1]]);
+  }
+  return out;
+}
+// American moneyline -> implied probability
+function mlProb(v) {
+  const n = parseFloat(String(v ?? '').replace('+', ''));
+  if (!Number.isFinite(n) || n === 0) return null;
+  return n > 0 ? 100 / (n + 100) : -n / (-n + 100);
+}
+// bookmaker closing odds (ESPN pickcenter, first provider), margin removed proportionally
+function parseOdds(s) {
+  for (const pc of s.pickcenter || []) {
+    const ml = pc.moneyline || {};
+    let h = mlProb(ml.home?.close?.odds), d = mlProb(ml.draw?.close?.odds), a = mlProb(ml.away?.close?.odds);
+    if (h == null || d == null || a == null) { h = mlProb(pc.homeTeamOdds?.moneyLine); d = mlProb(pc.drawOdds?.moneyLine); a = mlProb(pc.awayTeamOdds?.moneyLine); }
+    if (h == null || d == null || a == null) continue;
+    const t = h + d + a;
+    if (!(t > 0.9 && t < 1.4)) continue;
+    return [+(h / t).toFixed(4), +(d / t).toFixed(4), +(a / t).toFixed(4)];
+  }
+  return null;
+}
+const STY_KEYS = { possessionPct: 'poss', totalPasses: 'pas', accuratePasses: 'pasa', totalCrosses: 'crs', totalLongBalls: 'lb', totalTackles: 'tk', interceptions: 'itc', foulsCommitted: 'fc', totalShots: 'sh', shotsOnTarget: 'sot', wonCorners: 'cor' };
+const inBox = (x, y) => x != null && y != null && x >= 84.3 && y >= 20.4 && y <= 79.6;
+// compact per-side numbers for the team style profile (no need to parse the big detail JSON later)
+function styleOf(stats, shots) {
+  const o = { h: {}, a: {} };
+  for (const st of stats || []) { const k = STY_KEYS[st.k]; if (!k) continue; const h = parseFloat(st.h), a = parseFloat(st.a); if (Number.isFinite(h)) o.h[k] = h; if (Number.isFinite(a)) o.a[k] = a; }
+  for (const [side, key] of [[0, 'h'], [1, 'a']]) {
+    const t = o[key]; let spg = 0, peng = 0, opg = 0, bx = 0, dist = 0, nd = 0;
+    for (const s of shots) {
+      if (s[1] !== side) continue;
+      if (s[4] & 16) continue; // own goals are not this side's shots
+      if (s[4] & 1) { if (s[4] & 4) peng++; else if (s[4] & 8) spg++; else opg++; }
+      if (s[4] & 4) continue;
+      if (inBox(s[2], s[3])) bx++;
+      if (s[2] != null && s[3] != null) { dist += Math.hypot((100 - s[2]) * 1.05, (s[3] - 50) * 0.68); nd++; }
+    }
+    Object.assign(t, { spg, peng, opg, bx, ns: nd, dist: +dist.toFixed(1) });
+  }
+  return o;
+}
+// shot xG from location: logistic in distance and goal-mouth angle (headers lower, penalties 0.76).
+// Only the shape matters when ESPN has the team xG: each side's shots are rescaled to ESPN's total.
+function shotXg(x, y, f) {
+  if (f & 4) return 0.76;
+  if (x == null || y == null) return 0.08;
+  const dx = Math.max(0.5, (100 - x) * 1.05), dy = (y - 50) * 0.68, d = Math.hypot(dx, dy);
+  let a = Math.atan2(7.32 * dx, dx * dx + dy * dy - 13.4); if (a < 0) a += Math.PI;
+  const z = -1.0 - 0.11 * d + 1.1 * a - (f & 2 ? 0.9 : 0);
+  return 1 / (1 + Math.exp(-z));
+}
+function xgTimeline(m, d) {
+  const shots = d?.shots;
+  if (!Array.isArray(shots)) return null;
+  const raw = shots.map(s => (s[4] & 16) ? 0 : shotXg(s[2], s[3], s[4]));
+  const espn = [m.hxg, m.axg], scaled = [false, false];
+  for (const side of [0, 1]) {
+    const tgt = espn[side];
+    if (tgt == null) continue;
+    let pen = 0, open = 0;
+    shots.forEach((s, i) => { if (s[1] !== side || (s[4] & 16)) return; if (s[4] & 4) pen += raw[i]; else open += raw[i]; });
+    const want = Math.max(0, tgt - pen);
+    if (open > 0) { const k = want / open; shots.forEach((s, i) => { if (s[1] === side && !(s[4] & 16) && !(s[4] & 4)) raw[i] *= k; }); scaled[side] = true; }
+  }
+  const pts = shots.map((s, i) => [s[0], s[1], +raw[i].toFixed(3), s[4], s[5], s[2], s[3]]);
+  const tot = [0, 1].map(side => +pts.filter(p => p[1] === side).reduce((n, p) => n + p[2], 0).toFixed(2));
+  // chance of each result if every shot is an independent coin flip with its xG (own goals added as they happened)
+  const dist = side => { let pr = [1]; for (const p of pts) { if (p[1] !== side || (p[3] & 16)) continue; const q = Math.min(0.99, p[2]), nx = new Array(pr.length + 1).fill(0); pr.forEach((v, k) => { nx[k] += v * (1 - q); nx[k + 1] += v * q; }); pr = nx; } return pr; };
+  const og = [0, 1].map(side => pts.filter(p => p[1] === side && (p[3] & 16)).length);
+  const ph = dist(0), pa = dist(1); let w = 0, dr = 0, l = 0;
+  ph.forEach((a, i) => pa.forEach((b, j) => { const g1 = i + og[0], g2 = j + og[1]; if (g1 > g2) w += a * b; else if (g1 === g2) dr += a * b; else l += a * b; }));
+  return { pts, tot, espn, scaled, wdl: [+w.toFixed(3), +dr.toFixed(3), +l.toFixed(3)] };
+}
+// re-read a finished match's summary for shots / odds / style (no pstats rewrite)
+async function refreshDetail(env, m) {
+  const s = await espn(ESPN + m.league + '/summary?event=' + m.id);
+  const p = parseSummary(s);
+  if (!p.final) { await env.DB.prepare('UPDATE matches SET dv=1 WHERE id=?').bind(m.id).run(); return null; }
+  const o = p.odds || [null, null, null];
+  await env.DB.prepare('UPDATE matches SET detail=?, dv=2, oh=?, od=?, oa=?, sty=? WHERE id=?').bind(JSON.stringify(p.detail), o[0], o[1], o[2], JSON.stringify(p.sty), m.id).run();
+  return p;
+}
+async function tickRefresh(env, now) {
+  // v21: read this season's finished matches once more for the half-by-half events (periods + fouls/offsides)
+  if (!(await kvGet(env, 'dvreset:21'))) {
+    await env.DB.prepare("UPDATE matches SET dv=NULL WHERE dv=2 AND detail_state='final' AND kickoff>=?").bind(seasonStart(curSeason(new Date(now)))).run();
+    await kvSet(env, 'dvreset:21', { at: now });
+  }
+  const r = await env.DB.prepare("SELECT id, league FROM matches WHERE dv IS NULL AND detail_state='final' AND kickoff>=? ORDER BY kickoff DESC LIMIT 2").bind(seasonStart(curSeason(new Date(now)))).all();
+  for (const m of r.results || []) { try { await refreshDetail(env, m); } catch (e) { await env.DB.prepare('UPDATE matches SET dv=0 WHERE id=?').bind(m.id).run(); } }
+}
+
+// ---------- per-match player rating (0-10 scale, 6.0 = neutral) ----------
+// Weights hand-set, then scaled so 2026/27 starters average ~6.8 with sd ~0.7 in every position group.
+function matchRating(r, grp) {
+  const n = v => +v || 0, mins = n(r.mins);
+  if (mins < 10) return null;
+  const f = Math.min(1, mins / 90), home = r.team_id === r.home_id;
+  const gf = home ? r.home_score : r.away_score, ga = home ? r.away_score : r.home_score;
+  if (gf == null || ga == null) return null;
+  let s = 6 + (gf > ga ? 0.3 : gf < ga ? -0.3 : 0) * f;
+  s += n(r.goals) * (grp === 'FWD' ? 0.9 : grp === 'MID' ? 1.0 : 1.1) + n(r.assists) * 0.65 - n(r.og) * 0.8 - 0.3 * n(r.yc) - 1.5 * n(r.rc);
+  const off = Math.max(0, n(r.shots) - n(r.sot)), hasx = r.hasx ?? (r.xg != null);
+  if (hasx) {
+    s += 0.7 * n(r.xg) + 0.7 * n(r.xa) + 0.12 * n(r.kp) + 0.15 * n(r.bcc) + 0.08 * n(r.sot) - 0.03 * off + 0.15 * n(r.drb) - 0.04 * (n(r.drt) - n(r.drb))
+      + 0.03 * n(r.prog) + 0.015 * n(r.ft3) + 0.006 * n(r.pasa) - 0.03 * (n(r.pas) - n(r.pasa))
+      + 0.15 * n(r.tkw) + 0.05 * (n(r.tk) - n(r.tkw)) + 0.15 * n(r.itc) + 0.03 * n(r.rec) + (grp === 'DEF' || grp === 'GK' ? 0.06 : 0.04) * n(r.clr) + 0.2 * n(r.blk)
+      + 0.04 * n(r.dw) - 0.04 * n(r.dl) + 0.05 * n(r.aw) - 0.03 * n(r.al) - 0.06 * n(r.tov);
+    if (grp === 'GK') s += 0.6 * n(r.gp);
+  } else s += 0.15 * n(r.sot) - 0.03 * off;
+  if (grp === 'GK') s += 0.18 * n(r.saves) + 0.3;
+  if (grp === 'FWD') s += 0.15;
+  if (grp === 'GK' || grp === 'DEF') { if (ga === 0 && mins >= 60) s += grp === 'GK' ? 0.5 : 0.4; else s -= 0.15 * ga * f; }
+  s = 6 + 0.7 * (s - 6);
+  if (s > 8.5) s = 8.5 + (s - 8.5) * 0.6;
+  return Math.round(clamp(s, 3, 10) * 10) / 10;
+}
+const PX_SEL = 'x.player_id IS NOT NULL hasx, ' + PXM.map(k => 'x.' + k).join(', ');
+// most-played position per player (subs have no position in the match feed)
+async function usualPos(env, ids) {
+  const out = {};
+  if (!ids.length) return out;
+  const r = await env.DB.prepare('SELECT player_id, pos, SUM(mins) m FROM pstats WHERE player_id IN (' + ids.map(lit).join(',') + ') AND pos IS NOT NULL GROUP BY player_id, pos').all();
+  const best = {};
+  for (const x of r.results || []) if (!best[x.player_id] || x.m > best[x.player_id]) { best[x.player_id] = x.m; out[x.player_id] = x.pos; }
+  return out;
+}
+async function matchRatings(env, m) {
+  if (!m.completed || m.home_score == null) return null;
+  const rows = (await env.DB.prepare('SELECT p.player_id, p.team_id, p.pos, p.starter, p.mins, p.goals, p.assists, p.shots, p.sot, p.yc, p.rc, p.saves, p.conc, p.og, ' + PX_SEL + ' FROM pstats p LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE p.match_id=?').bind(m.id).all()).results || [];
+  if (!rows.length) return null;
+  const need = rows.filter(r => !r.pos).map(r => r.player_id), up = await usualPos(env, need);
+  const out = {}; let motm = null, hasx = 0;
+  for (const r of rows) {
+    const grp = posGroup(r.pos || up[r.player_id]);
+    const v = matchRating({ ...r, home_id: m.home_id, home_score: m.home_score, away_score: m.away_score }, grp);
+    if (v == null) continue;
+    out[r.player_id] = v; if (r.hasx) hasx++;
+    if (!motm || v > out[motm] || (v === out[motm] && r.mins > rows.find(x => x.player_id === motm).mins)) motm = r.player_id;
+  }
+  return { r: out, motm, full: hasx > 0 };
+}
+
+// ---------- similar players: distance between percentile profiles in the same position group ----------
+async function simPool(env) {
+  const cs = curSeason(), k = 'sim1:' + cs;
+  const c = await kvGet(env, k, 12 * HOUR);
+  if (c) return c;
+  const D = await pctDists(env);
+  const [b, x] = await Promise.all([
+    env.DB.prepare("SELECT player_id, pos, SUM(mins) mins, SUM(goals) g, SUM(assists) a, SUM(shots) sh, SUM(sot) sot, SUM(saves) sv, SUM(conc) cc, MAX(kickoff||'|'||team_id||'|'||league||'|'||COALESCE(tname,'')||'|'||COALESCE(name,'')) lt FROM pstats WHERE kickoff>=? AND mins>0 GROUP BY player_id, pos").bind(seasonStart(cs)).all(),
+    env.DB.prepare('SELECT player_id, ' + PXM.map(kk => 'SUM(CASE WHEN ' + kk + ' IS NOT NULL THEN mins ELSE 0 END) m_' + kk + ', SUM(' + kk + ') ' + kk).join(', ') + ' FROM px WHERE season=? AND mins>0 GROUP BY player_id').bind(cs).all(),
+  ]);
+  const P = {};
+  const g0 = () => { const t = { mins: 0, g: 0, a: 0, sh: 0, sot: 0, sv: 0, cc: 0, xm: {}, x: {}, pm: {}, lt: '' }; for (const kk of PXM) { t.x[kk] = 0; t.xm[kk] = 0; } return t; };
+  for (const r of b.results || []) { const t = P[r.player_id] ??= g0(); for (const kk of ['mins', 'g', 'a', 'sh', 'sot', 'sv', 'cc']) t[kk] += r[kk] || 0; if (r.pos) t.pm[r.pos] = (t.pm[r.pos] || 0) + (r.mins || 0); if ((r.lt || '') > t.lt) t.lt = r.lt; }
+  for (const r of x.results || []) { const t = P[r.player_id]; if (!t) continue; for (const kk of PXM) { t.x[kk] += r[kk] || 0; t.xm[kk] += r['m_' + kk] || 0; } }
+  const list = [];
+  for (const [id, t] of Object.entries(P)) {
+    const pos = Object.keys(t.pm).sort((p, q) => t.pm[q] - t.pm[p] || (p < q ? -1 : 1))[0]; if (!pos || t.mins < PCT_MIN) continue;
+    const grp = posGroup(pos), Dg = D[grp]; if (!Dg) continue;
+    const v = RADAR[grp].map(key => { const val = pctVal(t, key), arr = Dg[key]; return val == null || !arr || arr.length < 10 ? null : Math.round(100 * pctOf(arr, +val.toFixed(4), PCT_EXTRA[key]?.low)); });
+    const [, team, league, tname, ...nm] = t.lt.split('|');
+    list.push([id, nm.join('|'), team, tname, league, grp, t.mins, v, pos]);
+  }
+  const out = { season: cs, list };
+  await kvSet(env, k, out);
+  return out;
+}
+async function apiSimilar(env, id, u) {
+  const scope = ['all', 'league', 'other', 'top5'].includes(u.searchParams.get('scope')) ? u.searchParams.get('scope') : 'all';
+  const pool = await simPool(env), me = pool.list.find(p => p[0] === id);
+  const labels = k => { const m = MET[k] || PCT_EXTRA[k]; return { k, zh: m.zh, en: m.en }; };
+  if (!me) return json({ id, scope, error: 'pool', min: PCT_MIN }, 200, 300);
+  const keys = RADAR[me[5]], have = keys.map((_, i) => me[7][i] != null);
+  const need = Math.max(3, have.filter(Boolean).length - 2);
+  const out = [];
+  for (const p of pool.list) {
+    if (p[0] === id || p[5] !== me[5]) continue;
+    if (scope === 'league' && p[4] !== me[4]) continue;
+    if (scope === 'other' && p[2] === me[2]) continue;
+    if (scope === 'top5' && !OLD_LEAGUES.includes(p[4])) continue;
+    let sq = 0, n = 0, worst = null;
+    keys.forEach((_, i) => { const a = me[7][i], b2 = p[7][i]; if (a == null || b2 == null) return; const dd = b2 - a; sq += dd * dd; n++; if (!worst || Math.abs(dd) > Math.abs(worst[1])) worst = [keys[i], dd]; });
+    if (n < need) continue;
+    const dist = Math.sqrt(sq / n);
+    out.push({ id: p[0], name: p[1], team: p[2], tname: p[3], league: p[4], mins: p[6], v: p[7], sim: Math.round(100 - dist), dist, n, worst });
+  }
+  out.sort((a, b) => a.dist - b.dist || b.mins - a.mins || (a.id < b.id ? -1 : 1));
+  return json({ id, scope, grp: me[5], me: { id, name: me[1], team: me[2], tname: me[3], league: me[4], mins: me[6], v: me[7] }, keys: keys.map(labels), pool: pool.list.filter(p => p[5] === me[5]).length, list: out.slice(0, 5).map(x => ({ ...x, dist: +x.dist.toFixed(2) })) }, 200, 300);
+}
+
+// ---------- prediction record: model vs bookmaker closing odds ----------
+async function apiRecord(env) {
+  const cs = curSeason(), ck = 'rec1:' + cs;
+  const c = await kvGet(env, ck, 10 * MIN);
+  if (c) return c;
+  const keys = LEAGUES.filter(l => !l[2]).map(l => l[0]);
+  const data = await Promise.all(keys.map(key => predictionAuditLeague(env, key)));
+  const odds = {};
+  for (const r of (await env.DB.prepare('SELECT id, oh, od, oa FROM matches WHERE season=? AND completed=1 AND oh IS NOT NULL').bind(cs).all()).results || []) odds[String(r.id)] = [r.oh, r.od, r.oa];
+  const cov = await env.DB.prepare("SELECT COUNT(*) n, SUM(CASE WHEN dv IS NOT NULL THEN 1 ELSE 0 END) done FROM matches WHERE season=? AND detail_state='final' AND league NOT LIKE 'uefa.%'").bind(cs).first();
+  const matches = [];
+  keys.forEach((key, i) => {
+    for (const m of data[i].matches) {
+      if (Date.parse(m[1]) < Date.parse(seasonStart(cs))) continue;
+      matches.push([m[0], m[1], key, m[4], m[5], m[6], m[7], m[8], odds[String(m[0])] || null, m[9] === 'live' ? 1 : 0, m[2], m[3]]);
+    }
+  });
+  matches.sort((a, b) => a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : (a[0] < b[0] ? -1 : 1));
+  const out = { season: cs, matches, refreshed: { n: cov?.n || 0, done: cov?.done || 0 } };
+  await kvSet(env, ck, out);
+  return out;
+}
+
+// ---------- team style profile ----------
+async function apiStyle(env, league) {
+  const cs = curSeason(), ck = 'sty1:' + league;
+  const c = await kvGet(env, ck, HOUR);
+  if (c) return c;
+  const rows = (await env.DB.prepare('SELECT id, home_id, away_id, home_name, away_name, home_score hg, away_score ag, hxg, axg, sty FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL').bind(league, cs).all()).results || [];
+  const T = {};
+  const t0 = (id, name) => T[id] ??= { id, name, n: 0, ns: 0, poss: 0, pas: 0, pasa: 0, opas: 0, crs: 0, lb: 0, def: 0, sh: 0, osh: 0, sot: 0, gf: 0, ga: 0, nx: 0, xg: 0, xga: 0, xsh: 0, xosh: 0, spg: 0, peng: 0, opg: 0, bx: 0, shn: 0, dist: 0, nd: 0, cor: 0 };
+  for (const m of rows) {
+    const H = t0(m.home_id, m.home_name), A = t0(m.away_id, m.away_name);
+    H.n++; A.n++; H.gf += m.hg; H.ga += m.ag; A.gf += m.ag; A.ga += m.hg;
+    let s = null; try { s = m.sty ? JSON.parse(m.sty) : null; } catch (e) { s = null; }
+    if (!s || !s.h || s.h.poss == null || s.a.poss == null) continue;
+    for (const [me, op, a, b, xg, xga] of [[H, A, s.h, s.a, m.hxg, m.axg], [A, H, s.a, s.h, m.axg, m.hxg]]) {
+      me.ns++; me.poss += a.poss; me.pas += a.pas || 0; me.pasa += a.pasa || 0; me.opas += b.pas || 0; me.crs += a.crs || 0; me.lb += a.lb || 0;
+      me.def += (a.tk || 0) + (a.itc || 0) + (a.fc || 0); me.sh += a.sh || 0; me.osh += b.sh || 0; me.sot += a.sot || 0; me.cor += a.cor || 0;
+      me.spg += a.spg || 0; me.peng += a.peng || 0; me.opg += a.opg || 0; me.bx += a.bx || 0; me.shn += (a.sh || 0); me.dist += a.dist || 0; me.nd += a.ns || 0;
+      if (xg != null && xga != null) { me.nx++; me.xg += xg; me.xga += xga; me.xsh += a.sh || 0; me.xosh += b.sh || 0; }
+    }
+  }
+  const r2 = (v, d = 2) => v == null || !Number.isFinite(v) ? null : +v.toFixed(d);
+  const teams = Object.values(T).map(t => {
+    const goals = t.spg + t.peng + t.opg;
+    return {
+      id: t.id, name: t.name, n: t.n, ns: t.ns, nx: t.nx,
+      poss: t.ns ? r2(t.poss / t.ns, 1) : null,
+      pacc: t.pas ? r2(100 * t.pasa / t.pas, 1) : null,
+      pas: t.ns ? r2(t.pas / t.ns, 0) : null,
+      ppda: t.def ? r2(t.opas / t.def, 1) : null,
+      sh: t.ns ? r2(t.sh / t.ns, 1) : null,
+      osh: t.ns ? r2(t.osh / t.ns, 1) : null,
+      xgsh: t.xsh ? r2(t.xg / t.xsh, 3) : null,
+      xgash: t.xosh ? r2(t.xga / t.xosh, 3) : null,
+      xg: t.nx ? r2(t.xg / t.nx) : null, xga: t.nx ? r2(t.xga / t.nx) : null,
+      crs: t.ns ? r2(t.crs / t.ns, 1) : null,
+      lbp: t.pas ? r2(100 * t.lb / t.pas, 1) : null,
+      box: t.nd ? r2(100 * t.bx / Math.max(1, t.nd), 1) : null,
+      dist: t.nd ? r2(t.dist / t.nd, 1) : null,
+      spg: t.spg, peng: t.peng, opg: t.opg, goals,
+      spShare: goals ? r2(100 * (t.spg + t.peng) / goals, 1) : null,
+    };
+  }).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  const out = { league, season: cs, matches: rows.length, covered: rows.filter(m => m.sty).length, teams };
+  await kvSet(env, ck, out);
+  return out;
+}
+
+// ---------- UEFA league-phase simulation inputs ----------
+const UEFA_KEYS = ['uefa.champions', 'uefa.europa', 'uefa.europa.conf'];
+async function apiCupSim(env, league) {
+  const cs = curSeason(), ck = 'cs1:' + league;
+  const c = await kvGet(env, ck, 30 * MIN);
+  if (c) return c;
+  // strength from every UEFA match of this season (all three cups) plus last season's at weight 0.4
+  const all = (await env.DB.prepare("SELECT id, league, season, stage, kickoff, completed, home_id, home_name, away_id, away_name, home_score hg, away_score ag, hxg, axg FROM matches WHERE league LIKE 'uefa.%' AND season>=? ORDER BY kickoff").bind(cs - 1).all()).results || [];
+  const fitMs = [];
+  for (const m of all) {
+    if (!m.completed || m.hg == null || m.ag == null) continue;
+    const xgOk = m.hxg != null && m.axg != null;
+    const hg = xgOk ? (1 - TM_XW) * m.hg + TM_XW * m.hxg : m.hg, ag = xgOk ? (1 - TM_XW) * m.ag + TM_XW * m.axg : m.ag;
+    fitMs.push(m.season === cs ? { home_id: m.home_id, away_id: m.away_id, hg, ag } : { home_id: m.home_id, away_id: m.away_id, hg, ag, old: 1, wt: TM_PRIOR });
+  }
+  const M = tmFit(fitMs, TM_K);
+  const phase = all.filter(m => m.league === league && m.season === cs && m.stage === 'league-phase');
+  const T = {};
+  const t0 = (id, name) => T[id] ??= { id, name, p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, agf: 0, aw: 0, pts: 0 };
+  const left = [];
+  for (const m of phase) {
+    const h = t0(m.home_id, m.home_name), a = t0(m.away_id, m.away_name);
+    if (m.completed && m.hg != null && m.ag != null) {
+      h.p++; a.p++; h.gf += m.hg; h.ga += m.ag; a.gf += m.ag; a.ga += m.hg; a.agf += m.ag;
+      if (m.hg > m.ag) { h.w++; a.l++; h.pts += 3; } else if (m.hg < m.ag) { a.w++; h.l++; a.pts += 3; a.aw++; } else { h.d++; a.d++; h.pts++; a.pts++; }
+    } else {
+      const p = tmProb(M, m.home_id, m.away_id);
+      left.push([String(m.id), m.home_id, m.away_id, +p.lh.toFixed(3), +p.la.toFixed(3), m.kickoff]);
+    }
+  }
+  const str = {};
+  for (const id of Object.keys(T)) { const x = M.T[id]; str[id] = [x ? +x.att.toFixed(3) : 1, x ? +x.def.toFixed(3) : 1, x ? x.n : 0]; }
+  const ko = all.filter(m => m.league === league && m.season === cs && m.stage !== 'league-phase').length;
+  const out = { league, season: cs, H: +M.H.toFixed(3), A: +M.A.toFixed(3), teams: Object.values(T), left, str, played: phase.length - left.length, total: phase.length, ko, fitN: fitMs.length };
+  await kvSet(env, ck, out);
+  return out;
+}
+
+// ---------- v21: was a player's role in this match different from usual, and did he get the ball where it counts? ----------
+// Compares this match with the player's other matches this season (all competitions, >= 30 min, with box-touch data).
+// Counts are per 90 minutes; shares (of the team's box touches / xG) only use matches where he played >= 60 min.
+const ROLE_MIN = 20, ROLE_BASE_MIN = 30, ROLE_SHARE_MIN = 60, ROLE_N = 5;
+// sd floors keep a player with very steady numbers from getting huge z-scores out of tiny differences
+const ROLE_FLOOR = { tch: 3, out: 3, tib: 1, sh: 0.6, xg: 0.12, tibS: 0.04, xgS: 0.08, ttib: 4, tpae: 4, txg: 0.3 };
+function roleStat(vals, v, key) {
+  const a = vals.filter(x => x != null && Number.isFinite(x));
+  if (v == null || !Number.isFinite(v) || a.length < ROLE_N) return a.length ? { n: a.length, m: +(a.reduce((s, x) => s + x, 0) / a.length).toFixed(3) } : null;
+  const n = a.length, mean = a.reduce((s, x) => s + x, 0) / n;
+  const sd = Math.sqrt(a.reduce((s, x) => s + (x - mean) ** 2, 0) / (n - 1));
+  const sdf = Math.max(sd, ROLE_FLOOR[key] || 0);
+  const below = a.filter(x => x < v).length, same = a.filter(x => x === v).length;
+  return { n, m: +mean.toFixed(3), sd: +sd.toFixed(3), z: +((v - mean) / sdf).toFixed(2), zr: (v - mean) / sdf, pct: Math.round(100 * (below + same / 2) / n), lo: +Math.min(...a).toFixed(3), hi: +Math.max(...a).toFixed(3) };
+}
+function roleVerdict(c, b, t) {
+  const z = k => b[k]?.zr, has = k => z(k) != null;
+  if (!has('out') || !has('tib')) return ['few'];
+  const v = [];
+  const deep = z('out') >= 1;
+  const lowBox = z('tib') <= -1 || (has('tibS') && z('tibS') <= -1);
+  if (deep && lowBox) v.push('pulled');
+  else if (deep) v.push('deepok');
+  const tz = t?.ttib?.zr;
+  if (tz != null && tz <= -1 && z('tib') <= -0.5) v.push('teamstarved');
+  else if (!deep && lowBox && !(tz != null && tz <= -0.5)) v.push('notfound');
+  if (has('xg') && z('xg') >= 1 && c.xg >= 0.4) v.push('chances');
+  if (c.xg != null && c.xg >= 0.5 && c.g <= c.xg - 0.7) v.push('wasteful');
+  if (c.xg != null && c.g - c.xg >= 0.8) v.push('clinical');
+  if (has('tch') && z('tch') <= -1 && (!has('xg') || z('xg') <= -0.5) && !v.includes('teamstarved')) v.push('quiet');
+  if (!v.length) v.push('normal');
+  return v;
+}
+async function apiRole(env, id) {
+  const m = await env.DB.prepare('SELECT id, league, season, kickoff, completed, home_id, away_id, home_score, away_score, hxg, axg, htib, atib, hpae, apae, htch, atch, hxsp, axsp, hxot, axot, detail, dv FROM matches WHERE id=?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  if (!m.completed) return json({ id, ready: false, why: 'notdone' }, 200, 60);
+  const ck = 'role1:' + id;
+  const c0 = await kvGet(env, ck, 10 * MIN);
+  if (c0) return json(c0, 200, 60);
+  const cur = (await env.DB.prepare('SELECT p.player_id, p.team_id, p.name, p.pos, p.mins, p.goals, p.shots, x.tch, x.tib, x.xg, x.bcm, x.pae FROM pstats p LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE p.match_id=?').bind(id).all()).results || [];
+  const need = cur.filter(r => !r.pos).map(r => r.player_id), up = await usualPos(env, need);
+  const players = cur.filter(r => (r.mins || 0) >= ROLE_MIN && posGroup(r.pos || up[r.player_id]) !== 'GK');
+  if (!players.length || !players.some(r => r.tib != null)) {
+    const out = { id, ready: false, why: 'pending' };
+    return json(out, 200, 60);
+  }
+  const ids = players.map(r => r.player_id);
+  const base = (await env.DB.prepare(`SELECT x.player_id, x.match_id, x.team_id, x.mins, x.tch, x.tib, x.xg, p.goals, p.shots, mm.home_id, mm.htib, mm.atib, mm.hxg, mm.axg
+    FROM px x JOIN pstats p ON p.player_id=x.player_id AND p.match_id=x.match_id JOIN matches mm ON mm.id=x.match_id
+    WHERE x.player_id IN (${ids.map(lit).join(',')}) AND x.season=? AND x.match_id<>? AND x.tib IS NOT NULL AND x.mins>=?`).bind(m.season, id, ROLE_BASE_MIN).all()).results || [];
+  const tms = (await env.DB.prepare('SELECT id, home_id, away_id, htib, atib, hpae, apae, hxg, axg FROM matches WHERE season=? AND completed=1 AND id<>? AND htib IS NOT NULL AND (home_id IN (?, ?) OR away_id IN (?, ?))')
+    .bind(m.season, id, m.home_id, m.away_id, m.home_id, m.away_id).all()).results || [];
+  // the team's own numbers in a match row
+  const side = (r, tid) => String(r.home_id) === String(tid) ? 'h' : 'a';
+  const tnum = (r, tid) => { const s = side(r, tid); return { ttib: r[s + 'tib'], tpae: r[s + 'pae'], txg: r[s + 'xg'] }; };
+  const team = {};
+  for (const tid of [m.home_id, m.away_id]) {
+    const c = tnum(m, tid);
+    const rows = tms.filter(r => String(r.home_id) === String(tid) || String(r.away_id) === String(tid)).map(r => tnum(r, tid));
+    team[tid] = { cur: c, n: rows.length };
+    for (const k of ['ttib', 'tpae', 'txg']) team[tid][k] = roleStat(rows.map(r => r[k]), c[k], k);
+  }
+  // per-shot xG from the shot map (scaled to ESPN's team total, as on the xG tab)
+  let detail = m.detail ? JSON.parse(m.detail) : null;
+  // stored before v21: no periods / fouls yet, read the summary once (1 request)
+  if (detail && !Array.isArray(detail.acts)) {
+    try { const p = await refreshDetail(env, m); if (p) { detail = p.detail; m.detail = JSON.stringify(detail); } } catch (e) { /* split stays unavailable */ }
+  }
+  const X = xgTimeline(m, detail);
+  const nameOf = {}, pinfo = {};
+  for (const t of Object.values(detail?.teams || {})) for (const p of t.players || []) { nameOf[p.id] = p.name; pinfo[p.id] = p; }
+  const halfOk = Array.isArray(detail?.acts) && Array.isArray(detail?.shots) && detail.shots.every(x => x.length >= 7);
+  // minutes on the pitch in each half (stoppage time not counted, like the match minutes)
+  const halfMins = p => { if (!p) return null; const a = p.st ? 0 : p.in; if (a == null) return null; const b = p.out ?? 90; return [Math.max(0, Math.min(b, 45) - Math.min(a, 45)), Math.max(0, Math.min(b, 90) - Math.max(a, 45))]; };
+  const halves = nm => {
+    const h = [0, 1].map(() => ({ sh: 0, sot: 0, g: 0, xg: 0, fc: 0, fw: 0, off: 0 }));
+    detail.shots.forEach((sh, i) => { if (sh[5] !== nm || (sh[4] & 16) || sh[6] < 1 || sh[6] > 2) return; const o = h[sh[6] - 1]; o.sh++; if (sh[4] & 1) { o.g++; o.sot++; } else if (sh[4] & 32) o.sot++; o.xg += X ? X.pts[i][2] : 0; });
+    for (const a of detail.acts) { if (a[3] !== nm || a[1] < 1 || a[1] > 2) continue; h[a[1] - 1][['', 'fc', 'fw', 'off'][a[2]]]++; }
+    h.forEach(o => { o.xg = +o.xg.toFixed(2); });
+    return h;
+  };
+  const per90 = (v, mins) => v == null || !mins ? null : v * 90 / mins;
+  const out = [];
+  for (const r of players) {
+    const tid = r.team_id, s = side(m, tid), tt = { ttib: m[s + 'tib'], txg: m[s + 'xg'] };
+    const g = r.goals || 0, mins = r.mins;
+    const c = {
+      mins, g, sh: r.shots || 0, tch: r.tch, tib: r.tib, out: r.tch != null && r.tib != null ? r.tch - r.tib : null, xg: r.xg, bcm: r.bcm, pae: r.pae,
+      tibS: r.tib != null && tt.ttib > 0 && mins >= ROLE_SHARE_MIN ? r.tib / tt.ttib : null,
+      xgS: r.xg != null && tt.txg > 0.05 && mins >= ROLE_SHARE_MIN ? r.xg / tt.txg : null,
+    };
+    const mine = base.filter(b => b.player_id === r.player_id);
+    const b9 = k => mine.map(b => per90(k === 'out' ? (b.tch != null ? b.tch - b.tib : null) : k === 'sh' ? b.shots : b[k], b.mins));
+    const share = (num, den) => mine.filter(b => b.mins >= ROLE_SHARE_MIN).map(b => { const ss = side(b, b.team_id), d = b[ss + den]; return b[num] != null && d > (den === 'xg' ? 0.05 : 0) ? b[num] / d : null; });
+    const bs = {
+      tch: roleStat(b9('tch'), per90(c.tch, mins), 'tch'), out: roleStat(b9('out'), per90(c.out, mins), 'out'), tib: roleStat(b9('tib'), per90(c.tib, mins), 'tib'),
+      sh: roleStat(b9('sh'), per90(c.sh, mins), 'sh'), xg: roleStat(b9('xg'), per90(c.xg, mins), 'xg'),
+      tibS: roleStat(share('tib', 'tib'), c.tibS, 'tibS'), xgS: roleStat(share('xg', 'xg'), c.xgS, 'xgS'),
+    };
+    for (const k of ['tibS', 'xgS']) if (c[k] != null) c[k] = +c[k].toFixed(3);
+    const nm = nameOf[r.player_id] || r.name;
+    const shots = X ? X.pts.filter(p => p[4] && p[4] === nm && !(p[3] & 16)).map(p => [p[0], p[2], p[3]]).sort((a, b) => b[1] - a[1]) : [];
+    const hm = halfMins(pinfo[r.player_id]);
+    out.push({ half: halfOk ? halves(nm) : null, hmins: hm, pid: r.player_id, name: r.name, team: tid, pos: r.pos || up[r.player_id] || null, grp: posGroup(r.pos || up[r.player_id]), n: mine.length, c, b: bs, shots, v: roleVerdict(c, bs, team[tid]) });
+  }
+  out.sort((a, b) => (a.team === m.home_id ? 0 : 1) - (b.team === m.home_id ? 0 : 1) || b.c.mins - a.c.mins);
+  // raw z-scores were only for the verdicts
+  for (const p of out) for (const k in p.b) if (p.b[k]) delete p.b[k].zr;
+  for (const tid in team) for (const k of ['ttib', 'tpae', 'txg']) if (team[tid][k]) delete team[tid][k].zr;
+  const res = { id, ready: true, season: m.season, team, players: out, shotsOk: !!X, halfOk };
+  await kvSet(env, ck, res);
+  return json(res, 200, 60);
+}
+
+// ---------- v21: pre / post-match reports (ESPN team news feeds; headlines + summary + link only) ----------
+function newsPick(m, arts) {
+  const k = Date.parse(m.kickoff), out = [];
+  for (const a of arts || []) {
+    const t = Date.parse(a.published);
+    if (!(t >= k - 3 * DAY && t <= k + 4 * DAY)) continue; // older "both teams" pieces were mostly unrelated (cup draws, rankings)
+    const cats = a.categories || [];
+    const teams = new Set(cats.filter(c => c.type === 'team').map(c => String(c.teamId ?? c.team?.id)));
+    const ev = cats.some(c => c.type === 'event' && String(c.eventId ?? c.event?.id) === String(m.id));
+    if (!ev && !(teams.has(String(m.home_id)) && teams.has(String(m.away_id)))) continue;
+    const u = a.links?.web?.href;
+    out.push({
+      id: String(a.id ?? a.headline), ty: String(a.type || ''), h: String(a.headline || '').slice(0, 220), d: String(a.description || '').slice(0, 400), at: a.published,
+      u: typeof u === 'string' && /^https:\/\//.test(u) ? u : null, ev: ev ? 1 : 0,
+      ath: cats.filter(c => c.type === 'athlete').map(c => c.description || c.athlete?.description).filter(Boolean).slice(0, 8),
+    });
+  }
+  return out;
+}
+async function newsFetch(env, m, prev) {
+  const feeds = await Promise.all([m.home_id, m.away_id].map(t => espn(ESPN + m.league + '/news?team=' + t + '&limit=50').catch(() => null)));
+  if (feeds.every(f => !f)) throw new Error('news feed');
+  const k = Date.parse(m.kickoff), keep = x => { const t = Date.parse(x.at); return t >= k - 3 * DAY && t <= k + 4 * DAY; };
+  const by = new Map((prev || []).filter(keep).map(x => [x.id, x]));
+  for (const f of feeds) for (const x of newsPick(m, f?.articles)) by.set(x.id, x);
+  return [...by.values()].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)).slice(-30);
+}
+async function apiNews(env, id) {
+  const m = await env.DB.prepare('SELECT id, league, kickoff, completed, home_id, away_id FROM matches WHERE id=?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  const now = Date.now(), k = Date.parse(m.kickoff), key = 'nws1:' + id;
+  const c = await kvGet(env, key);
+  if (c && (c.final || now - c.at < HOUR)) return json(c, 200, 300);
+  // ESPN's team feeds only reach back about a week: nothing to find for older matches we never archived
+  if (!c && now > k + 7 * DAY) return json({ at: now, final: true, items: [], late: 1 }, 200, 3600);
+  if (now < k - 6 * DAY) return json({ at: now, items: [], early: 1 }, 200, 600);
+  let items;
+  try { items = await newsFetch(env, m, c?.items); }
+  catch (e) { return json(c || { at: now, items: [], err: 1 }, 200, 60); }
+  const fin = !!m.completed && now > k + 36 * HOUR;
+  const v = { at: now, final: fin, items };
+  await kvSet(env, key, v);
+  if (fin) await env.DB.prepare('UPDATE matches SET nws=1 WHERE id=?').bind(id).run();
+  return json(v, 200, 300);
+}
+async function tickNews(env, now) {
+  const r = await env.DB.prepare('SELECT id, league, kickoff, completed, home_id, away_id FROM matches WHERE completed=1 AND nws IS NULL AND kickoff>=? AND kickoff<=? ORDER BY kickoff DESC LIMIT 3')
+    .bind(iso(now - 6 * DAY), iso(now - 36 * HOUR)).all();
+  for (const m of r.results || []) {
+    const key = 'nws1:' + m.id, c = await kvGet(env, key);
+    let items;
+    try { items = await newsFetch(env, m, c?.items); } catch (e) { continue; }
+    await kvSet(env, key, { at: now, final: true, items });
+    await env.DB.prepare('UPDATE matches SET nws=1 WHERE id=?').bind(m.id).run();
+  }
+}
+
+// ---------- v22: team tactics over the season (ESPN team stats per match) ----------
+// One row per finished match this season, all competitions. ppda = ESPN's PPDA (opponent passes per defensive action
+// in the opponent's part of the pitch; lower = harder press); poss from the match summary; box touches / entries,
+// shots in the box and possession won in the final third from ESPN's team statistics.
+const TAC_KEYS = ['ppda', 'poss', 'tib', 'pae', 'sib', 'pwa', 'xg', 'xga'];
+function tacRow(m, tid) {
+  const h = String(m.home_id) === String(tid), s = h ? 'h' : 'a', o = h ? 'a' : 'h';
+  let sty = null; try { sty = m.sty ? JSON.parse(m.sty) : null; } catch (e) { sty = null; }
+  const poss = sty && sty[s] && Number.isFinite(sty[s].poss) ? sty[s].poss : null;
+  return {
+    id: m.id, k: m.kickoff, lg: m.league, ha: h ? 'H' : 'A', opp: h ? m.away_name : m.home_name, oppId: h ? m.away_id : m.home_id,
+    gf: h ? m.home_score : m.away_score, ga: h ? m.away_score : m.home_score,
+    poss, ppda: m[s + 'ppda'], oppda: m[o + 'ppda'], tib: m[s + 'tib'], otib: m[o + 'tib'], pae: m[s + 'pae'], opae: m[o + 'pae'],
+    sib: m[s + 'sib'], osib: m[o + 'sib'], pwa: m[s + 'pwa'], opwa: m[o + 'pwa'], xg: m[s + 'xg'], xga: m[o + 'xg'],
+  };
+}
+const TAC_COLS = 'id, league, kickoff, home_id, away_id, home_name, away_name, home_score, away_score, sty, hppda, appda, htib, atib, hpae, apae, hsib, asib, hpwa, apwa, hxg, axg';
+async function apiTactics(env, tid) {
+  const cs = curSeason(), ck = 'tac1:' + tid;
+  const c = await kvGet(env, ck, HOUR);
+  if (c) return json(c, 200, 300);
+  const rows = (await env.DB.prepare('SELECT ' + TAC_COLS + ' FROM matches WHERE season=? AND completed=1 AND home_score IS NOT NULL AND (home_id=? OR away_id=?) ORDER BY kickoff').bind(cs, tid, tid).all()).results || [];
+  if (!rows.length) return json({ error: 'not found' }, 404);
+  const games = rows.map(m => tacRow(m, tid));
+  // league averages (per team-match) for the domestic league this team plays in
+  const dom = rows.map(m => m.league).find(l => LKEYS.has(l) && !l.startsWith('uefa.')) || null;
+  let avg = null;
+  if (dom) {
+    const ak = 'taca1:' + dom;
+    avg = await kvGet(env, ak, HOUR);
+    if (!avg) {
+      const a = await env.DB.prepare(`SELECT AVG(hppda + appda) / 2 ppda, COUNT(hppda) n, AVG(htib + atib) / 2.0 tib, AVG(hpae + apae) / 2.0 pae, AVG(hsib + asib) / 2.0 sib, AVG(hpwa + apwa) / 2.0 pwa, AVG(hxg + axg) / 2 xg
+        FROM matches WHERE league=? AND season=? AND completed=1 AND tv=1`).bind(dom, cs).first();
+      avg = { league: dom, n: a?.n || 0 };
+      for (const k of ['ppda', 'tib', 'pae', 'sib', 'pwa', 'xg']) avg[k] = a && a[k] != null ? +(+a[k]).toFixed(3) : null;
+      avg.xga = avg.xg; avg.poss = 50;
+      await kvSet(env, ak, avg);
+    }
+  }
+  const out = { team: tid, season: cs, league: dom, games, avg };
+  await kvSet(env, ck, out);
+  return json(out, 200, 300);
+}
+
+// The fill key is the Worker secret FILL_KEY (any long random string). Without it /api/fill is closed.
+const sha256hex = async t => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)))]
+  .map(b => b.toString(16).padStart(2, '0')).join('');
+async function fillAuth(req, env) {
+  const k = req.headers.get('x-fill-key') || '';
+  if (!k || !env.FILL_KEY || String(env.FILL_KEY).length < 16) return false;
+  return (await sha256hex(k)) === (await sha256hex(String(env.FILL_KEY)));
+}
+async function fillReset(env, now) {
+  if (await kvGet(env, 'fillreset:1')) return;
+  const cs = curSeason(new Date(now));
+  await env.DB.batch([
+    env.DB.prepare("UPDATE matches SET ext=NULL, ext_fail=0, ext_try=NULL WHERE (ext=3 OR ext_fail>0) AND kickoff>=?").bind(seasonStart(cs - 1)),
+    env.DB.prepare('UPDATE matches SET xgst=NULL, xgfail=0 WHERE xgst=3'),
+  ]);
+  await kvSet(env, 'fillreset:1', { at: now });
+}
+async function apiFillTodo(env, u) {
+  const now = Date.now(), cs = curSeason(new Date(now));
+  await fillReset(env, now);
+  const n = clamp(+u.searchParams.get('n') || 6, 1, 20);
+  const pm = (await env.DB.prepare("SELECT id, league, detail FROM matches WHERE ext IS NULL AND detail_state='final' AND kickoff>=? AND COALESCE(ext_try,0)<? ORDER BY kickoff DESC LIMIT ?").bind(seasonStart(cs - 1), now - 20 * MIN, n).all()).results || [];
+  if (pm.length < n) pm.push(...((await env.DB.prepare("SELECT id, league, detail FROM matches WHERE ext=1 AND xv IS NULL AND kickoff>=? AND COALESCE(ext_try,0)<? ORDER BY kickoff DESC LIMIT ?").bind(seasonStart(cs - 1), now - 20 * MIN, n - pm.length).all()).results || []));
+  const xm = (await env.DB.prepare('SELECT id, league, home_id, away_id FROM matches WHERE xgst IS NULL AND completed=1 ORDER BY kickoff DESC LIMIT ?').bind(n * 2).all()).results || [];
+  if (xm.length < n * 2) xm.push(...((await env.DB.prepare('SELECT id, league, home_id, away_id FROM matches WHERE xgst=1 AND tv IS NULL AND kickoff>=? ORDER BY kickoff DESC LIMIT ?').bind(seasonStart(cs - 1), n * 2 - xm.length).all()).results || []));
+  return json({
+    core: CORE, pxKeys: Object.keys(PXMAP), xgKeys: XG_KEYS,
+    px: pm.map(m => ({ id: m.id, league: m.league, list: extList(m.detail ? JSON.parse(m.detail) : null).map(([tid, p]) => [tid, p.id]) })),
+    xg: xm.map(m => ({ id: m.id, league: m.league, h: m.home_id, a: m.away_id })),
+  }, 200, 0);
+}
+async function apiFill(env, req) {
+  if (req.method !== 'POST') return json({ error: 'POST only' }, 405, 0);
+  const now = Date.now();
+  const body = await req.json();
+  const stmts = [], out = { px: [], xg: [] };
+  for (const it of (body.px || []).slice(0, 20)) {
+    const m = await env.DB.prepare("SELECT id, league, kickoff, season, detail, ext, ext_fail, xv FROM matches WHERE id=? AND detail_state='final'").bind(String(it.id)).first();
+    const refill = m && m.ext === 1 && m.xv == null;
+    if (!m || (m.ext != null && !refill)) { out.px.push([it.id, 'skip']); continue; }
+    const list = extList(m.detail ? JSON.parse(m.detail) : null);
+    const st = it.stats || {};
+    const res = list.map(([tid, p]) => {
+      const raw = st[tid + '|' + p.id];
+      if (!raw || typeof raw !== 'object') return null;
+      const o = {};
+      for (const [k, v] of Object.entries(raw)) if (PXMAP[k] && v != null && Number.isFinite(+v)) o[PXMAP[k]] = Number(v);
+      return [tid, p, o];
+    });
+    const ext = list.length ? extBuild(env, m, list, res) : { state: 2 };
+    if (refill) {
+      // stored before v21: keep the old rows unless the new answer is complete; never retry forever
+      stmts.push(env.DB.prepare('UPDATE matches SET xv=?, ext_try=? WHERE id=?').bind(ext.state === 1 ? 1 : ext.state === 2 ? 2 : 0, now, m.id));
+      if (ext.state === 1 && ext.stmt) stmts.push(ext.stmt);
+      out.px.push([m.id, ext.state === 1 ? 1 : 'refill-' + (ext.state ?? 'fail'), ext.ok ?? 0, ext.total ?? 0]);
+      continue;
+    }
+    const fails = ext.state == null ? (m.ext_fail || 0) + 1 : 0;
+    stmts.push(env.DB.prepare('UPDATE matches SET ext=?, ext_try=?, ext_fail=?, xv=? WHERE id=?').bind(ext.state ?? (fails >= 5 ? 3 : null), now, fails, ext.state === 1 ? 1 : null, m.id));
+    if (ext.stmt) stmts.push(ext.stmt);
+    out.px.push([m.id, ext.state ?? null, ext.ok ?? 0, ext.total ?? 0]);
+  }
+  for (const it of (body.xg || []).slice(0, 40)) {
+    const m = await env.DB.prepare('SELECT id, xgst, xgfail, tv FROM matches WHERE id=? AND completed=1').bind(String(it.id)).first();
+    const tref = m && m.xgst === 1 && m.tv == null;
+    if (!m || (m.xgst != null && !tref)) { out.xg.push([it.id, 'skip']); continue; }
+    if (tref && !(it.h && it.a)) { stmts.push(env.DB.prepare('UPDATE matches SET tv=0 WHERE id=?').bind(m.id)); out.xg.push([m.id, 'fail']); continue; }
+    if (it.h && it.a) { stmts.push(xgStmt(env, m.id, it.h, it.a)); out.xg.push([m.id, 'ok']); }
+    else { const f = (m.xgfail || 0) + 1; stmts.push(env.DB.prepare('UPDATE matches SET xgfail=?, xgst=? WHERE id=?').bind(f, f >= 5 ? 3 : null, m.id)); out.xg.push([m.id, 'fail']); }
+  }
+  // new detailed stats: let the percentile pools and position norms rebuild, at most once an hour while a fill runs
+  if (out.px.some(x => x[1] === 1)) { const cs = curSeason(new Date(now)); stmts.push(env.DB.prepare('DELETE FROM kv WHERE k IN (?, ?) AND t<?').bind('pxdist:' + cs, 'pxnorm:' + cs, now - HOUR)); }
+  if (stmts.length) await env.DB.batch(stmts);
+  await kvSet(env, 'fill:last', { at: now, px: out.px.length, xg: out.xg.length });
+  return json(out, 200, 0);
+}
+async function apiStatus(env) {
+  const a = await env.DB.prepare("SELECT COUNT(*) n, SUM(completed) done, SUM(CASE WHEN detail_state='final' THEN 1 ELSE 0 END) det, SUM(CASE WHEN detail_state='gave_up' THEN 1 ELSE 0 END) gu FROM matches WHERE season=?").bind(curSeason()).first();
+  const j = await env.DB.prepare('SELECT COUNT(*) n, SUM(CASE WHEN due<=? THEN 1 ELSE 0 END) pending FROM jobs').bind(Date.now()).first();
+  const cs = curSeason();
+  const x = (await env.DB.prepare("SELECT season, COALESCE(ext,-1) ext, COUNT(*) n FROM matches WHERE completed=1 AND detail_state='final' AND season>=? GROUP BY season, COALESCE(ext,-1)").bind(cs - 1).all()).results || [];
+  const ext = {};
+  for (const r of x) { const o = ext[r.season] ??= { todo: 0, stored: 0, none: 0, gaveUp: 0 }; o[{ '-1': 'todo', 1: 'stored', 2: 'none', 3: 'gaveUp' }[r.ext] || 'todo'] += r.n; }
+  const rf = await env.DB.prepare("SELECT SUM(CASE WHEN ext=1 AND xv IS NULL THEN 1 ELSE 0 END) px, SUM(CASE WHEN xgst=1 AND tv IS NULL THEN 1 ELSE 0 END) tm FROM matches WHERE kickoff>=?").bind(seasonStart(cs - 1)).first();
+  return json({ ghDispatch: await kvGet(env, 'gh:last'), roleRefill: { playersTodo: rf?.px || 0, teamsTodo: rf?.tm || 0 }, detailed: ext, extLast: await kvGet(env, 'ext:last'), coreHdr: await kvGet(env, 'core:hdr'), fillLast: await kvGet(env, 'fill:last'), tickErr: await kvGet(env, 'tick:err'), season: curSeason(), matches: a.n, completed: a.done || 0, withDetails: a.det || 0, detailsGaveUp: a.gu || 0, monthJobs: j.n, monthJobsPending: j.pending || 0, oldSeasons: await kvGet(env, 'old:prog') }, 200, 10);
+}
+
+async function handle(req, env, ctx) {
+  const u = new URL(req.url);
+  const p = u.pathname;
+  if (p === '/cal.ics') { try { return await calIcs(req, env, u, ctx); } catch (e) { return new Response('calendar error: ' + (e && e.message || e), { status: 500 }); } }
+  if (!p.startsWith('/api/')) return new Response(APP_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=300' } });
+  await init(env);
+  try {
+    if (p === '/api/leagues') return json({ season: curSeason(), leagues: LEAGUES.map(([k, zh, cup]) => ({ k, zh, cup })) }, 200, 3600);
+    if (p === '/api/matches') return await apiMatches(env, u);
+    if (p === '/api/teamrating') { const l = u.searchParams.get('league'); return leagueOk(l) && !l.startsWith('uefa.') ? json(await apiTeamRating(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    if (p === '/api/predictionaudit') { const l = u.searchParams.get('league'); return leagueOk(l) && !l.startsWith('uefa.') ? json(await apiPredictionAudit(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    if (p === '/api/teamtrend') { const l = u.searchParams.get('league'); return leagueOk(l) && !l.startsWith('uefa.') ? json(await apiTeamTrend(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    if (p === '/api/teamluck') { const l = u.searchParams.get('league'); return leagueOk(l) && !l.startsWith('uefa.') ? json(await apiTeamLuck(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    if (p === '/api/record') return json(await apiRecord(env), 200, 300);
+    if (p === '/api/style') { const l = u.searchParams.get('league'); return leagueOk(l) && !l.startsWith('uefa.') ? json(await apiStyle(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    if (p === '/api/cupsim') { const l = u.searchParams.get('league'); return UEFA_KEYS.includes(l) ? json(await apiCupSim(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    if (p === '/api/standings') { const l = u.searchParams.get('league'); return leagueOk(l) ? json(await apiStandings(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    let m;
+    if ((m = p.match(/^\/api\/match\/(\d+)$/))) return await apiMatch(env, m[1]);
+    if ((m = p.match(/^\/api\/role\/(\d+)$/))) return await apiRole(env, m[1]);
+    if ((m = p.match(/^\/api\/news\/(\d+)$/))) return await apiNews(env, m[1]);
+    if ((m = p.match(/^\/api\/tactics\/(\d+)$/))) return await apiTactics(env, m[1]);
+    if ((m = p.match(/^\/api\/team\/(\d+)$/))) return await apiTeam(env, m[1], u);
+    if ((m = p.match(/^\/api\/player\/(\d+)$/))) return await apiPlayer(env, m[1], u);
+    if (p === '/api/players') return await apiPlayers(env, u);
+    if (p === '/api/bracket') return await apiBracket(env, u);
+    if (p === '/api/status') return await apiStatus(env);
+    if (p === '/api/fill/todo' || p === '/api/fill') {
+      if (!(await fillAuth(req, env))) return json({ error: 'forbidden' }, 403, 0);
+      return p === '/api/fill' ? await apiFill(env, req) : await apiFillTodo(env, u);
+    }
+    if ((m = p.match(/^\/api\/rating\/(\d+)$/))) return await apiRating(env, m[1]);
+    if ((m = p.match(/^\/api\/similar\/(\d+)$/))) return await apiSimilar(env, m[1], u);
+    if ((m = p.match(/^\/api\/preview\/(\d+)$/))) return await apiPreview(env, m[1]);
+    if (p === '/api/follow') return await apiFollow(env, u);
+    if (p === '/api/sub') return await apiSub(env, req);
+    return json({ error: 'not found' }, 404);
+  } catch (e) {
+    return json({ error: String(e && e.message || e) }, 500, 0);
+  }
+}
+
+export default {
+  fetch: (req, env, ctx) => handle(req, env, ctx),
+  scheduled: (ev, env, ctx) => ctx.waitUntil(tick(env)),
+};
+
+const APP_HTML = "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<meta name=\"theme-color\" content=\"#0f1d17\">\n<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n<meta name=\"apple-mobile-web-app-title\" content=\"纯净球讯\">\n<title>纯净球讯</title>\n<style>\n:root{--bg:#f3f5f4;--card:#fff;--ink:#14201b;--sub:#6b7a73;--line:#e6ebe8;--acc:#0f7a4f;--acc2:#e7f4ee;--dark:#0f1d17;--win:#0f7a4f;--lose:#c2412d;--draw:#8a9690}\n@media (prefers-color-scheme:dark){:root{--bg:#0c1210;--card:#151d1a;--ink:#e8efeb;--sub:#8b9a93;--line:#24302b;--acc:#35c287;--acc2:#16271f;--dark:#0b1411}}\n*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}\nhtml,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Hiragino Sans GB\",\"Microsoft YaHei\",system-ui,sans-serif}\nhtml,body{overscroll-behavior-y:none}\na{color:inherit;text-decoration:none}\nheader{position:sticky;top:0;z-index:5;background:var(--dark);color:#fff;padding:calc(env(safe-area-inset-top) + 10px) 14px 10px;display:flex;align-items:center;gap:10px}\nheader .back{font-size:22px;line-height:1;padding:0 6px 0 0;cursor:pointer;opacity:.9}\nheader .lang{border:1px solid rgba(255,255,255,.35);background:transparent;color:#fff;border-radius:999px;padding:3px 10px;font:600 12px/1.4 inherit;cursor:pointer;flex:none}\nheader .lang b{color:#5fe0a3}\nheader h1{font-size:17px;margin:0;font-weight:700;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\nbody{min-height:100dvh}\nmain{overflow-x:clip;padding:10px 10px calc(64px + env(safe-area-inset-bottom));max-width:760px;margin:0 auto}\nnav.bottom{position:fixed;bottom:0;left:0;right:0;z-index:5;background:var(--card);border-top:1px solid var(--line);display:flex;padding-bottom:env(safe-area-inset-bottom)}\nnav.bottom a{flex:1;text-align:center;padding:9px 0 8px;font-size:12px;color:var(--sub)}\nnav.bottom a b{display:block;font-size:18px;line-height:1.2;font-weight:600}\nnav.bottom a.on{color:var(--acc)}\n.card{background:var(--card);border-radius:12px;margin:0 0 10px;overflow:hidden;border:1px solid var(--line)}\n.card h3{margin:0;padding:10px 12px;font-size:13px;color:var(--sub);font-weight:600;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}\n.tabs{display:flex;gap:6px;overflow-x:auto;padding:2px 0 10px;scrollbar-width:none}\n.tabs::-webkit-scrollbar{display:none}\n.tabs a,.tabs button{flex:none;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:6px 13px;border-radius:999px;font-size:14px;cursor:pointer}\n.tabs .on{background:var(--acc);border-color:var(--acc);color:#fff}\n.dates{display:flex;gap:6px;overflow-x:auto;padding:2px 0 10px;scrollbar-width:none}\n.dates::-webkit-scrollbar{display:none}\n.dates a{flex:none;min-width:52px;padding-left:6px!important;padding-right:6px!important;text-align:center;border-radius:10px;padding:6px 0;background:var(--card);border:1px solid var(--line);font-size:12px;color:var(--sub)}\n.dates a b{display:block;font-size:16px;color:var(--ink)}\n.dates a.on{background:var(--acc);border-color:var(--acc);color:#fff}.dates a.on b{color:#fff}\n.m{display:grid;grid-template-columns:52px 1fr 58px 1fr;align-items:center;padding:10px 10px;border-top:1px solid var(--line);gap:6px}\n.card h3+.m,.card .m:first-child{border-top:0}\n.m .t{font-size:12px;color:var(--sub);text-align:left;line-height:1.25}\n.m .tm{display:flex;align-items:center;gap:6px;min-width:0}\n.m .tm span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.m .tm.h{justify-content:flex-end;text-align:right}\n.m .sc{text-align:center;font-weight:700;font-variant-numeric:tabular-nums;font-size:16px}\n.m .sc small{display:block;font-size:10px;font-weight:500;color:var(--sub)}\n.m .w{font-weight:700}\nimg.lg{width:22px;height:22px;object-fit:contain;flex:none}\nimg.lg.big{width:52px;height:52px}\n.empty{padding:28px 12px;text-align:center;color:var(--sub);font-size:14px}\ntable{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}\nth,td{padding:8px 4px;text-align:center;font-size:13px;border-top:1px solid var(--line);white-space:nowrap}\nth{color:var(--sub);font-weight:600;font-size:12px;border-top:0;position:sticky;top:0;background:var(--card)}\ntd.l,th.l{text-align:left}\ntd.tn{text-align:left;max-width:150px;overflow:hidden;text-overflow:ellipsis}\ntd.tn a{display:flex;align-items:center;gap:6px}\ntd.tn a span{overflow:hidden;text-overflow:ellipsis}\ntd.rk{width:30px;color:var(--sub);position:relative}\ntd.rk i{position:absolute;left:0;top:6px;bottom:6px;width:3px;border-radius:2px}\ntd b{font-weight:700}\n.scroll{overflow-x:auto}\n.pb{display:flex;height:18px;border-radius:9px;overflow:hidden;font-size:11px;font-weight:600;line-height:18px;font-variant-numeric:tabular-nums}\n.pb i{font-style:normal;text-align:center;min-width:34px;white-space:nowrap}\n.pb .w{background:#d9f2e3;color:#13803f}.pb .d{background:#eceeed;color:#5b6660}.pb .l{background:#dde8f7;color:#2a5ea8}\n.mp{padding:0 10px 9px 68px;margin-top:-4px}\n.pv-prob{padding:10px 12px 12px}.pv-prob .pb{height:26px;line-height:26px;border-radius:13px;font-size:13px}.pv-prob .nm{display:flex;justify-content:space-between;font-size:12px;color:var(--sub);margin-bottom:6px}\n.legend{padding:8px 12px;font-size:12px;color:var(--sub);display:flex;flex-wrap:wrap;gap:4px 14px;border-top:1px solid var(--line)}\n.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:-1px}\n.mh{padding:16px 12px 14px;text-align:center}\n.mh .lgname{font-size:12px;color:var(--sub);margin-bottom:10px}\n.mh .row{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px}\n.mh .tmb{display:flex;flex-direction:column;align-items:center;gap:6px;font-weight:600;font-size:14px}\n.mh .big{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:1px}\n.mh .st{font-size:12px;color:var(--sub);margin-top:4px}\n.ev{display:grid;grid-template-columns:1fr 44px 1fr;align-items:center;padding:7px 10px;border-top:1px solid var(--line);font-size:13px;gap:6px}\n.ev .mn{text-align:center;color:var(--sub);font-variant-numeric:tabular-nums;font-size:12px}\n.ev .r{text-align:left}.ev .lft{text-align:right}\n.ev small{display:block;color:var(--sub);font-size:11px}\n.ic{display:inline-block;font-size:11px;font-weight:700;min-width:16px;height:16px;line-height:16px;text-align:center;border-radius:3px;margin:0 3px;vertical-align:-2px}\n.ic.g{background:var(--acc2);color:var(--acc)}\n.ic.y{background:#f4c430;color:#4a3a00;width:11px;min-width:11px;height:15px}\n.ic.rd{background:#d63a2a;color:#fff;width:11px;min-width:11px;height:15px}\n.ic.in{color:var(--acc)}.ic.out{color:var(--lose)}\n.pl{display:flex;align-items:center;gap:8px;padding:7px 12px;border-top:1px solid var(--line);font-size:14px}\n.pl .no{width:24px;text-align:center;color:var(--sub);font-variant-numeric:tabular-nums;font-size:13px}\n.pl .nm{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.pl .ps{font-size:11px;color:var(--sub);width:34px;text-align:right}\n.bar{padding:8px 12px;border-top:1px solid var(--line)}\n.bar .lab{display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px;font-variant-numeric:tabular-nums}\n.bar .lab span:nth-child(2){color:var(--sub);font-size:12px}\n.bar .tr{display:flex;gap:4px;height:6px}\n.bar .tr i{display:block;border-radius:3px;background:var(--line);flex:1;position:relative;overflow:hidden}\n.bar .tr i b{position:absolute;top:0;bottom:0;background:var(--acc)}\n.bar .tr i:first-child b{right:0}.bar .tr i:last-child b{left:0;background:#7b8c85}\n.filters{display:flex;flex-wrap:wrap;gap:8px;padding:10px 12px;align-items:center}\n.filters label{font-size:12px;color:var(--sub);display:flex;flex-direction:column;gap:3px}\n.filters input,.filters select{font:inherit;font-size:14px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}\n.quick{display:flex;gap:6px;padding:0 12px 10px;flex-wrap:wrap}\n.quick button{border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:999px;padding:4px 11px;font-size:13px;cursor:pointer}\n.br{display:flex;gap:10px;overflow-x:auto;padding:12px}\n.br .col{flex:none;width:180px;display:flex;flex-direction:column}\n.br .col h4{margin:0 0 8px;font-size:12px;color:var(--sub);text-align:center}\n.br .col .ties{flex:1;display:flex;flex-direction:column;justify-content:space-around;gap:8px}\n.tie{border:1px solid var(--line);border-radius:9px;background:var(--bg);font-size:13px;overflow:hidden}\n.tie .tr{display:flex;align-items:center;gap:6px;padding:5px 8px}\n.tie .tr+.tr{border-top:1px solid var(--line)}\n.tie .tr span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.tie .tr b{font-variant-numeric:tabular-nums}\n.tie .tr.win span{font-weight:700}\n.tie .legs{font-size:11px;color:var(--sub);padding:3px 8px;border-top:1px dashed var(--line)}\n.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}\n.grid a{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 14px;font-weight:700;font-size:17px}\n.grid a small{display:block;font-weight:500;font-size:12px;color:var(--sub);margin-top:3px}\n.muted{color:var(--sub);font-size:12px}\n.rlc{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;margin:2px 0 2px 4px;white-space:nowrap}.rlc.warn{background:#fdf0dc;color:#9a5b00}.rlc.bad{background:#fbe3df;color:var(--lose)}.rlc.good{background:var(--acc2);color:var(--acc)}.rlc.info{background:#e6eef8;color:#2b5d8f}.rlc.mute{background:var(--line);color:var(--sub)}\n.rlrow{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--line);color:var(--ink);text-decoration:none}.rlrow.on{background:var(--acc2)}.rlrow .ch{text-align:right}\n.rlsw a.on{outline:2px solid var(--acc)}.rlwhy{padding:4px 12px 8px;font-size:14px;line-height:1.55}.rlwhy p{margin:6px 0}\n.rlt td{padding:6px 10px;border-top:1px solid var(--line);font-size:13px;text-align:center;white-space:nowrap}.rlt td.l{text-align:left;white-space:normal}\n.zb{display:inline-block;position:relative;width:60px;height:6px;border-radius:3px;background:var(--line);vertical-align:middle;margin-right:5px}.zb i{position:absolute;top:-2px;width:10px;height:10px;border-radius:50%;margin-left:-5px}\n.rlshots>div{display:flex;gap:10px;padding:6px 12px;border-top:1px solid var(--line);font-size:13px}.rlshots>div span:first-child{width:44px;color:var(--sub)}.rlshots b{width:40px}\n.nwi{padding:10px 12px;border-top:1px solid var(--line)}.nwi a{color:var(--ink)}.nwi p{margin:4px 0;font-size:13px;color:var(--sub);line-height:1.45}\n.pill{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;background:var(--acc2);color:var(--acc);margin-left:6px;vertical-align:1px}\n.pager{display:flex;justify-content:space-between;align-items:center;padding:0 2px 10px}\n.pager button{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:6px 12px;font-size:14px;cursor:pointer}\n.pager span{font-size:13px;color:var(--sub)}\n.loading{padding:40px 0;text-align:center;color:var(--sub)}\n.res{display:inline-block;width:18px;height:18px;line-height:18px;border-radius:4px;color:#fff;font-size:11px;font-weight:700;text-align:center}\n.star{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:5px 14px;font-size:14px;cursor:pointer;margin-top:10px}.star.on{background:#fff6d6;border-color:#f0c64a;color:#a5780a}\n.cmp{width:100%;border-collapse:collapse}.cmp td{padding:7px 10px;border-top:1px solid var(--line);font-size:14px}.cmp td.v{width:30%;font-variant-numeric:tabular-nums}.cmp td.v.l{text-align:right}.cmp td.k{text-align:center;color:var(--mut,#888);font-size:12px;width:40%}.cmp td.win{font-weight:800;color:var(--acc)}.cmp-h{display:flex;gap:8px;padding:12px}.cmp-h a{flex:1;text-align:center;font-weight:700;color:var(--ink);text-decoration:none}.cmp-h .vs{flex:0;color:var(--mut,#888);font-weight:400}.cal-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border-top:1px solid var(--line)}.cal-bar a,.cal-bar button{font:inherit;font-size:13px;padding:6px 12px;border-radius:16px;border:1px solid var(--line);background:none;color:var(--ink);text-decoration:none;cursor:pointer}.cal-bar a{background:var(--ink);color:#fff;border-color:var(--ink)}.cal-bar .muted{font-size:12px;width:100%}.fav-row{display:flex;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--line);font-size:14px;color:var(--ink);text-decoration:none}.fav-row .nm{font-weight:600;flex:1;display:flex;align-items:center;gap:6px;min-width:0}.fav-row .nx{color:var(--sub);font-size:12px;text-align:right}\n.pv{width:100%;border-collapse:collapse;font-size:14px}.pv td{padding:8px 10px;text-align:center;border-top:1px solid var(--line)}.pv td.l{text-align:left}.pv tr:first-child td{border-top:0;color:var(--sub);font-size:12px}\n.res.W{background:var(--win)}.res.L{background:var(--lose)}.res.D{background:var(--draw)}\n.rrow{display:flex;align-items:center;gap:8px;padding:6px 0}.rname{width:68px;flex:none;font-size:13px;color:var(--mut,#6b7280)}.rbar{flex:1;height:8px;border-radius:4px;background:var(--line);overflow:hidden}.rbar i{display:block;height:100%;border-radius:4px}.rval{width:86px;flex:none;font-size:13px;text-align:right}.rval b{font-size:16px}.rtext{flex:1;font-size:13px;line-height:1.5}.rverdict{margin:8px 12px 4px;padding:10px 12px;border-left:4px solid;border-radius:6px;background:rgba(127,127,127,.08);font-weight:700;font-size:16px}.rsec{padding:10px 12px 2px;font-weight:700;font-size:14px}.rlist{margin:4px 0 6px;padding:0 14px 0 30px;font-size:13px;line-height:1.6}\n.rt{display:inline-block;min-width:28px;padding:0 4px;border-radius:4px;color:#fff;font-size:12px;font-weight:700;text-align:center;line-height:18px;margin-left:4px}\n.sos-chip{display:inline-block;margin:2px;padding:2px 4px;border:1px solid;border-radius:4px;color:var(--ink);white-space:nowrap}.legend.sos-control select{max-width:100%;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:4px}\n</style>\n</head>\n<body>\n<header><span class=\"back\" id=\"back\" hidden>‹</span><h1 id=\"title\">纯净球讯</h1><button id=\"lang\" class=\"lang\" type=\"button\" aria-label=\"Language\">中 / EN</button></header>\n<main id=\"app\"><div class=\"loading\">加载中…</div></main>\n<nav class=\"bottom\">\n  <a href=\"#/\" data-n=\"home\"><b>⚽</b><span>比赛</span></a>\n  <a href=\"#/comps\" data-n=\"comps\"><b>🏆</b><span>赛事</span></a>\n  <a href=\"#/stats\" data-n=\"stats\"><b>📊</b><span>数据</span></a>\n</nav>\n<script>\nlet LANG='zh';try{LANG=localStorage.getItem('lang')||((navigator.language||'').toLowerCase().startsWith('zh')?'zh':'en')}catch(e){}\nconst EN={\"上周\": \"Prev week\", \"下周\": \"Next week\", \"两回合比分为总比分，括号内为点球大战比分。点日期查看单场。\": \"Two-leg scores are aggregate; brackets show penalty shoot-out. Tap a date for the match.\", \"中场\": \"Midfielders\", \"主教练：\": \"Manager: \", \"乌龙球\": \"Own goal\", \"事件\": \"Events\", \"五大联赛\": \"Top 5 leagues\", \"乌龙\": \"OG\", \"今天\": \"Today\", \"任意球\": \"free kick\", \"传中\": \"Crosses\", \"传球\": \"Passes\", \"传球成功率\": \"Pass accuracy\", \"伤\": \"Inj\", \"位置\": \"Pos\", \"保级附加赛\": \"Relegation play-off\", \"全部\": \"All\", \"其他\": \"Other\", \"决赛\": \"Final\", \"净\": \"GD\", \"出场\": \"Apps\", \"出场分钟\": \"Minutes\", \"出场次数\": \"Appearances\", \"分\": \"Pts\", \"分钟\": \"Min\", \"分钟数根据换人和红牌时间估算。\": \"Minutes are estimated from substitution and red-card times.\", \"前锋\": \"Forwards\", \"加载中\": \"Loading\", \"加载失败：\": \"Failed to load: \", \"助攻\": \"Assists\", \"助攻：\": \"Assist: \", \"升级\": \"Promotion\", \"半决赛\": \"Semi-finals\", \"可以先看上赛季的对阵。\": \"You can view last season's bracket meanwhile.\", \"后卫\": \"Defenders\", \"失球\": \"Conceded\", \"头球\": \"header\", \"完场\": \"FT\", \"对手\": \"Opponent\", \"射正\": \"On target\", \"射门\": \"Shots\", \"平\": \"D\", \"开始\": \"From\", \"德甲\": \"Bundesliga\", \"意甲\": \"Serie A\", \"成功传中\": \"Accurate crosses\", \"成功传球\": \"Accurate passes\", \"成功抢断\": \"Tackles won\", \"成功长传\": \"Accurate long balls\", \"扑救\": \"Saves\", \"技术统计\": \"Team stats\", \"抢断\": \"Tackles\", \"拦截\": \"Interceptions\", \"排序\": \"Sort by\", \"控球率\": \"Possession\", \"日期\": \"Date\", \"暂无事件\": \"No events yet\", \"暂无技术统计\": \"No team stats yet\", \"暂无数据\": \"No data\", \"暂无比赛\": \"No matches\", \"暂无积分榜\": \"No table available\", \"暂无详细数据，稍后再来看看\": \"No details yet, check back later\", \"暂无阵容数据\": \"No squad data\", \"替补\": \"Substitutes\", \"有效解围\": \"Effective clearances\", \"未开始\": \"Not started\", \"本赛季\": \"This season\", \"本赛季已完赛\": \"Finished this season:\", \"欧冠\": \"Champions League\", \"欧冠资格赛\": \"UCL qualifying\", \"欧协联\": \"Conference League\", \"欧协联资格赛\": \"UECL qualifying\", \"欧战\": \"European cups\", \"欧联\": \"Europa League\", \"欧联资格赛\": \"UEL qualifying\", \"比分\": \"Score\", \"比赛\": \"Matches\", \"没有比赛\": \"no matches\", \"法甲\": \"Ligue 1\", \"淘汰赛\": \"Knockouts\", \"淘汰赛还没开始，联赛阶段结束后这里会生成对阵图。\": \"Knockouts haven't started; the bracket appears after the league phase.\", \"淘汰赛附加赛\": \"Knockout play-offs\", \"点球\": \"Pens\", \"点球大战\": \"Penalty shoot-out\", \"点球进球\": \"Penalty goals\", \"犯规\": \"Fouls\", \"球员\": \"Player\", \"球员数据\": \"Player stats\", \"球队\": \"Team\", \"直接进16强\": \"Round of 16\", \"积分榜\": \"Table\", \"积分榜 · 赛程 · 对阵\": \"Table · Fixtures · Bracket\", \"积分榜 · 赛程 · 球员\": \"Table · Fixtures · Players\", \"红\": \"R\", \"红牌\": \"Red cards\", \"纯净球讯\": \"Pure Football\", \"结束\": \"To\", \"联赛阶段\": \"League phase\", \"胜\": \"W\", \"英超\": \"Premier League\", \"被封堵射门\": \"Blocked shots\", \"被犯规\": \"Fouled\", \"西甲\": \"LaLiga\", \"角球\": \"Corners\", \"解围\": \"Clearances\", \"负\": \"L\", \"赛\": \"P\", \"赛事\": \"Comps\", \"赛季数据正在后台陆续补全。\": \"Season data is still being filled in.\", \"赛程\": \"Fixtures\", \"越位\": \"Offsides\", \"近 30 天\": \"Last 30 days\", \"近 5 场\": \"Last 5\", \"近 7 天\": \"Last 7 days\", \"这一周没有比赛\": \"No matches this week\", \"这个时间段内没有出场记录\": \"No appearances in this period\", \"这个时间段内没有数据。\": \"No data in this period.\", \"进/失\": \"GF:GA\", \"进球\": \"Goals\", \"进球+助攻\": \"Goals + assists\", \"进行中\": \"Live\", \"逐场数据\": \"Match log\", \"重试\": \"Retry\", \"长传\": \"Long balls\", \"门将\": \"Goalkeepers\", \"阵容\": \"Squad\", \"降级\": \"Relegation\", \"首发\": \"Starts\", \"首发名单通常在开赛前约 1 小时公布\": \"Line-ups are usually announced about 1 hour before kick-off\", \"首发未公布\": \"Line-up not announced\", \"黄\": \"Y\", \"黄/红\": \"Y/R\", \"黄牌\": \"Yellow cards\", \"场，已收录球员数据\": \"; player data for\", \"场，其余正在后台补全。\": \"so far — the rest is being filled in.\"};\nconst TEAMZH={\"AFC Bournemouth\": \"伯恩茅斯\", \"Arsenal\": \"阿森纳\", \"Aston Villa\": \"阿斯顿维拉\", \"Brentford\": \"布伦特福德\", \"Brighton & Hove Albion\": \"布莱顿\", \"Chelsea\": \"切尔西\", \"Coventry City\": \"考文垂\", \"Crystal Palace\": \"水晶宫\", \"Everton\": \"埃弗顿\", \"Fulham\": \"富勒姆\", \"Hull City\": \"赫尔城\", \"Ipswich Town\": \"伊普斯维奇\", \"Leeds United\": \"利兹联\", \"Liverpool\": \"利物浦\", \"Manchester City\": \"曼城\", \"Manchester United\": \"曼联\", \"Newcastle United\": \"纽卡斯尔\", \"Nottingham Forest\": \"诺丁汉森林\", \"Sunderland\": \"桑德兰\", \"Tottenham Hotspur\": \"热刺\", \"Alavés\": \"阿拉维斯\", \"Athletic Club\": \"毕尔巴鄂竞技\", \"Atlético Madrid\": \"马德里竞技\", \"Barcelona\": \"巴塞罗那\", \"Celta Vigo\": \"塞尔塔\", \"Deportivo\": \"拉科鲁尼亚\", \"Elche\": \"埃尔切\", \"Espanyol\": \"西班牙人\", \"Getafe\": \"赫塔费\", \"Levante\": \"莱万特\", \"Málaga\": \"马拉加\", \"Osasuna\": \"奥萨苏纳\", \"Racing Santander\": \"桑坦德竞技\", \"Rayo Vallecano\": \"巴列卡诺\", \"Real Betis\": \"皇家贝蒂斯\", \"Real Madrid\": \"皇家马德里\", \"Real Sociedad\": \"皇家社会\", \"Sevilla\": \"塞维利亚\", \"Valencia\": \"瓦伦西亚\", \"Villarreal\": \"比利亚雷亚尔\", \"1. FC Union Berlin\": \"柏林联合\", \"Bayer Leverkusen\": \"勒沃库森\", \"Bayern Munich\": \"拜仁慕尼黑\", \"Borussia Dortmund\": \"多特蒙德\", \"Borussia Mönchengladbach\": \"门兴格拉德巴赫\", \"Eintracht Frankfurt\": \"法兰克福\", \"FC Augsburg\": \"奥格斯堡\", \"FC Cologne\": \"科隆\", \"Hamburg SV\": \"汉堡\", \"Mainz\": \"美因茨\", \"RB Leipzig\": \"莱比锡红牛\", \"SC Freiburg\": \"弗赖堡\", \"SC Paderborn 07\": \"帕德博恩\", \"SV Elversberg\": \"埃尔弗斯贝格\", \"Schalke 04\": \"沙尔克04\", \"TSG Hoffenheim\": \"霍芬海姆\", \"VfB Stuttgart\": \"斯图加特\", \"Werder Bremen\": \"云达不莱梅\", \"VfL Wolfsburg\": \"沃尔夫斯堡\", \"FC Heidenheim\": \"海登海姆\", \"St. Pauli\": \"圣保利\", \"AC Milan\": \"AC米兰\", \"AS Roma\": \"罗马\", \"Atalanta\": \"亚特兰大\", \"Bologna\": \"博洛尼亚\", \"Cagliari\": \"卡利亚里\", \"Como\": \"科莫\", \"Fiorentina\": \"佛罗伦萨\", \"Frosinone\": \"弗罗西诺内\", \"Genoa\": \"热那亚\", \"Internazionale\": \"国际米兰\", \"Juventus\": \"尤文图斯\", \"Lazio\": \"拉齐奥\", \"Lecce\": \"莱切\", \"Monza\": \"蒙扎\", \"Napoli\": \"那不勒斯\", \"Parma\": \"帕尔马\", \"Sassuolo\": \"萨索洛\", \"Torino\": \"都灵\", \"Udinese\": \"乌迪内斯\", \"Venezia\": \"威尼斯\", \"Hellas Verona\": \"维罗纳\", \"Pisa\": \"比萨\", \"Cremonese\": \"克雷莫纳\", \"AJ Auxerre\": \"欧塞尔\", \"AS Monaco\": \"摩纳哥\", \"Angers\": \"昂热\", \"Brest\": \"布雷斯特\", \"Le Havre AC\": \"勒阿弗尔\", \"Le Mans\": \"勒芒\", \"Lens\": \"朗斯\", \"Lille\": \"里尔\", \"Lorient\": \"洛里昂\", \"Lyon\": \"里昂\", \"Marseille\": \"马赛\", \"Nice\": \"尼斯\", \"Paris FC\": \"巴黎FC\", \"Paris Saint-Germain\": \"巴黎圣日耳曼\", \"Stade Rennais\": \"雷恩\", \"Strasbourg\": \"斯特拉斯堡\", \"Toulouse\": \"图卢兹\", \"Troyes\": \"特鲁瓦\", \"Nantes\": \"南特\", \"Metz\": \"梅斯\", \"AEK Athens\": \"雅典AEK\", \"Bodo/Glimt\": \"博德闪耀\", \"Club Brugge\": \"布鲁日\", \"FC Porto\": \"波尔图\", \"Fenerbahce\": \"费内巴切\", \"Feyenoord Rotterdam\": \"费耶诺德\", \"Galatasaray\": \"加拉塔萨雷\", \"LASK Linz\": \"林茨\", \"PSV Eindhoven\": \"埃因霍温\", \"Sabah FK\": \"萨巴\", \"Shakhtar Donetsk\": \"顿涅茨克矿工\", \"Slavia Prague\": \"布拉格斯拉维亚\", \"Slovan Bratislava\": \"布拉迪斯拉发斯洛万\", \"Sporting CP\": \"葡萄牙体育\", \"Viking FK\": \"维京\", \"Benfica\": \"本菲卡\", \"Olympiacos\": \"奥林匹亚科斯\", \"FK Qarabag\": \"卡拉巴赫\", \"AZ Alkmaar\": \"阿尔克马尔\", \"Anderlecht\": \"安德莱赫特\", \"Ararat-Armenia\": \"阿拉拉特-亚美尼亚\", \"Besiktas\": \"贝西克塔斯\", \"Celtic\": \"凯尔特人\", \"Dinamo Zagreb\": \"萨格勒布迪纳摩\", \"Ferencvaros\": \"费伦茨瓦罗斯\", \"Hapoel Be'er\": \"贝尔谢巴夏普尔\", \"Jagiellonia Bialystok\": \"比亚韦斯托克\", \"Lech Poznan\": \"波兹南莱赫\", \"Levski Sofia\": \"索非亚列夫斯基\", \"Lillestrom\": \"利勒斯特罗姆\", \"NEC Nijmegen\": \"奈梅亨\", \"NK Celje\": \"采列\", \"OFI Crete\": \"克里特OFI\", \"Omonia Nicosia\": \"尼科西亚奥莫尼亚\", \"RB Salzburg\": \"萨尔茨堡红牛\", \"SK Sturm Graz\": \"格拉茨风暴\", \"Sparta Prague\": \"布拉格斯巴达\", \"Torreense\": \"托雷斯\", \"Union St.-Gilloise\": \"圣吉罗斯联合\", \"Viktoria Plzen\": \"比尔森胜利\", \"AGF\": \"奥胡斯\", \"Ajax Amsterdam\": \"阿贾克斯\", \"Borac Banja Luka\": \"巴尼亚卢卡\", \"Braga\": \"布拉加\", \"CSKA Sofia\": \"索非亚中央陆军\", \"CSU Craiova\": \"克拉约瓦大学\", \"Egnatia\": \"埃格纳蒂亚\", \"F.C. København\": \"哥本哈根\", \"FC Lugano\": \"卢加诺\", \"FC Midtjylland\": \"中日德兰\", \"FC Nordsjælland\": \"北西兰\", \"FC Thun\": \"图恩\", \"FC Twente\": \"特温特\", \"Hajduk Split\": \"斯普利特海杜克\", \"Heart of Midlothian\": \"哈茨\", \"Iberia 1999\": \"伊比利亚1999\", \"Inter D'Escaldes\": \"埃斯卡尔德斯国际\", \"Jablonec\": \"亚布洛内茨\", \"KAA Gent\": \"根特\", \"Kairat Almaty\": \"阿拉木图凯拉特\", \"Kauno Zalgiris\": \"考纳斯萨尔基里斯\", \"KuPS Kuopio\": \"库奥皮奥\", \"Lincoln Red Imps\": \"林肯红魔\", \"Mjällby AIF\": \"米亚尔比\", \"Pafos\": \"帕福斯\", \"Panathinaikos\": \"帕纳辛纳科斯\", \"Red Star Belgrade\": \"贝尔格莱德红星\", \"Riga FC\": \"里加\", \"SK Brann\": \"布兰\", \"Sint-Truidense\": \"圣特鲁伊登\", \"Trabzonspor\": \"特拉布宗体育\"};\nconst T=z=>LANG==='en'?(EN[z]??z):z;const L=(z,e)=>LANG==='en'?e:z;\nconst TN=n=>LANG==='zh'&&n&&TEAMZH[n]?TEAMZH[n]:n;\nfunction setLang(l){try{localStorage.setItem('lang',l)}catch(e){}location.reload()}\nconst LG=[['eng.1',(T('英超'))],['esp.1',(T('西甲'))],['ger.1',(T('德甲'))],['ita.1',(T('意甲'))],['fra.1',(T('法甲'))],['uefa.champions',(T('欧冠'))],['uefa.europa',(T('欧联'))],['uefa.europa.conf',(T('欧协联'))]];\nconst LZ=Object.fromEntries(LG);const CUP=k=>k.startsWith('uefa.');\nconst STAGE={'league-phase':(T('联赛阶段')),'knockout-round-playoffs':(T('淘汰赛附加赛')),'round-of-32':L('32强','Round of 32'),'round-of-16':L('16强','Round of 16'),'quarterfinals':L('8强','Quarter-finals'),'semifinals':(T('半决赛')),'final':(T('决赛'))};\nconst KO=['knockout-round-playoffs','round-of-32','round-of-16','quarterfinals','semifinals','final'];\nconst STATZH={possessionPct:(T('控球率')),totalShots:(T('射门')),shotsOnTarget:(T('射正')),blockedShots:(T('被封堵射门')),wonCorners:(T('角球')),offsides:(T('越位')),foulsCommitted:(T('犯规')),yellowCards:(T('黄牌')),redCards:(T('红牌')),saves:(T('扑救')),totalPasses:(T('传球')),accuratePasses:(T('成功传球')),passPct:(T('传球成功率')),totalCrosses:(T('传中')),accurateCrosses:(T('成功传中')),totalLongBalls:(T('长传')),accurateLongBalls:(T('成功长传')),totalTackles:(T('抢断')),effectiveTackles:(T('成功抢断')),interceptions:(T('拦截')),totalClearance:(T('解围')),effectiveClearance:(T('有效解围')),penaltyKickGoals:(T('点球进球')),penaltyKickShots:(T('点球'))};\nconst STATORDER=['possessionPct','totalShots','shotsOnTarget','blockedShots','wonCorners','totalPasses','passPct','totalCrosses','totalTackles','interceptions','totalClearance','saves','foulsCommitted','offsides','yellowCards','redCards'];\nconst POSZH={G:(T('门将')),GK:(T('门将')),D:(T('后卫')),M:(T('中场')),F:(T('前锋'))};\nconst $=s=>document.querySelector(s);const app=$('#app');\ndocument.documentElement.lang=LANG==='en'?'en':'zh-CN';\n$('#lang').innerHTML=LANG==='en'?'中 / <b>EN</b>':'<b>中</b> / EN';$('#lang').onclick=()=>setLang(LANG==='en'?'zh':'en');\ndocument.querySelectorAll('nav.bottom a span').forEach((x,i)=>x.textContent=[L('比赛','Matches'),L('赛事','Comps'),L('数据','Stats')][i]);\nconst esc=s=>String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\nconst logo=(id,big)=>id?'<img class=\"lg'+(big?' big':'')+'\" loading=\"lazy\" alt=\"\" src=\"https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/'+id+'.png&h='+(big?104:44)+'&w='+(big?104:44)+'\" onerror=\"this.style.visibility=\\'hidden\\'\">':'';\nconst cache=new Map();\nasync function api(p,ttl=60e3){const c=cache.get(p);if(c&&Date.now()-c.t<ttl)return c.v;const r=await fetch(p);const v=await r.json();if(!r.ok)throw new Error(v.error||r.status);cache.set(p,{t:Date.now(),v});return v}\nconst pad=n=>String(n).padStart(2,'0');\nconst ymd=d=>d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());\nconst parseYmd=s=>{const[a,b,c]=s.split('-').map(Number);return new Date(a,b-1,c)};\nconst addDays=(d,n)=>{const x=new Date(d);x.setDate(x.getDate()+n);return x};\nconst WK=LANG==='en'?['Sun','Mon','Tue','Wed','Thu','Fri','Sat']:'日一二三四五六'.split('');const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];const wk=d=>LANG==='en'?WK[d.getDay()]:'周'+WK[d.getDay()];\nconst hm=s=>{const d=new Date(s);return pad(d.getHours())+':'+pad(d.getMinutes())};\nconst md=s=>{const d=new Date(s);return LANG==='en'?d.getDate()+'/'+(d.getMonth()+1):(d.getMonth()+1)+'/'+d.getDate()};\nconst dayTitle=d=>LANG==='en'?WK[d.getDay()]+' '+d.getDate()+' '+MON[d.getMonth()]:(d.getMonth()+1)+'月'+d.getDate()+'日 '+wk(d);\n// ---------- followed teams (stored on this device only) ----------\nlet FAV=[];try{FAV=JSON.parse(localStorage.getItem('fav')||'[]')}catch(e){}\nconst isFav=id=>FAV.some(f=>f.id===String(id));\nfunction toggleFav(id,name){id=String(id);FAV=isFav(id)?FAV.filter(f=>f.id!==id):FAV.concat([{id,name}]);try{localStorage.setItem('fav',JSON.stringify(FAV))}catch(e){}let sid=null;try{sid=localStorage.getItem('calid')}catch(e){}if(sid)syncSub()}\nfunction subId(){let i=null;try{i=localStorage.getItem('calid')}catch(e){}if(!i||!/^[a-z0-9]{16,32}$/.test(i)){const a='abcdefghijklmnopqrstuvwxyz0123456789',r=crypto.getRandomValues(new Uint8Array(20));i=[...r].map(x=>a[x%36]).join('');try{localStorage.setItem('calid',i)}catch(e){}}return i}\nfunction syncSub(force){const ids=FAV.map(f=>f.id).sort().join(',');let last=null;try{last=localStorage.getItem('calsynced')}catch(e){}if(!force&&last===ids)return Promise.resolve();return fetch('/api/sub',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:subId(),teams:FAV.map(f=>f.id)}),keepalive:true}).then(r=>{if(r.ok)try{localStorage.setItem('calsynced',ids)}catch(e){}}).catch(()=>{})}\nfunction calPath(){return location.host+'/cal.ics?sub='+subId()+'&lang='+(LANG==='en'?'en':'zh')}\nfunction calBar(){return '<div class=\"cal-bar\"><a href=\"webcal://'+calPath()+'\">'+L('📅 订阅到日历','📅 Add to calendar')+'</a><button id=\"calcopy\">'+L('复制订阅链接','Copy link')+'</button><span class=\"muted\">'+L('订阅一次就行：之后加减关注球队，日历会自动跟着变。开赛前 30 分钟提醒。','Subscribe once: the calendar follows your followed teams automatically. Alerts 30 min before kickoff.')+'</span></div>'}\nfunction bindCal(){syncSub();const a=$('.cal-bar a');if(a)a.addEventListener('click',()=>syncSub(true));const b=$('#calcopy');if(!b)return;b.onclick=()=>{const u='https://'+calPath();const ta=document.createElement('textarea');ta.value=u;ta.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}ta.remove();const done=()=>{b.textContent=L('已复制 ✓','Copied ✓')};if(ok)done();else if(navigator.clipboard)navigator.clipboard.writeText(u).then(done,()=>prompt('',u));else prompt('',u)}}\nfunction starBtn(id){return '<button class=\"star'+(isFav(id)?' on':'')+'\" id=\"favbtn\">'+(isFav(id)?L('★ 已关注','★ Following'):L('☆ 关注','☆ Follow'))+'</button>'}\nfunction bindStar(id,name){const b=$('#favbtn');if(b)b.onclick=()=>{toggleFav(id,name);b.outerHTML=starBtn(id);bindStar(id,name)}}\nfunction resPill(m,tid){const me=m.home_id===tid?m.home_score:m.away_score,op=m.home_id===tid?m.away_score:m.home_score;const r=me>op?'W':me<op?'L':(m.home_so!=null&&m.away_so!=null?((m.home_id===tid?m.home_so>m.away_so:m.away_so>m.home_so)?'W':'L'):'D');return '<span class=\"res '+r+'\">'+(r==='W'?L('胜','W'):r==='L'?L('负','L'):L('平','D'))+'</span>'}\nfunction seasonStart(){const n=new Date();const y=n.getMonth()>=6?n.getFullYear():n.getFullYear()-1;return new Date(y,6,1)}\nfunction setHead(t,back){$('#title').textContent=t;document.title=t===(T('纯净球讯'))?t:t+(' · '+T('纯净球讯'));$('#back').hidden=!back}\n$('#back').onclick=()=>history.length>1?history.back():(location.hash='#/');\nfunction navOn(n){document.querySelectorAll('nav.bottom a').forEach(a=>a.classList.toggle('on',a.dataset.n===n))}\nfunction err(e){app.innerHTML=('<div class=\"empty\">'+T('加载失败：'))+esc(e.message||e)+('<br><br><a href=\"javascript:location.reload()\" style=\"color:var(--acc)\">'+T('重试')+'</a></div>')}\n\nfunction statusText(m){\n  if(m.state==='pre')return hm(m.kickoff);\n  if(m.state==='in')return ('<span style=\"color:var(--lose)\">'+T('进行中')+'</span>');\n  if(m.completed)return (T('完场'));\n  return esc(m.status||'');\n}\nfunction scoreCell(m){\n  if(m.state==='pre'||m.home_score==null)return '<div class=\"sc\"><small>'+(m.state==='pre'?(T('未开始')):esc(m.status))+'</small>vs</div>';\n  let so=(m.home_so!=null&&m.away_so!=null)?('<small>'+T('点球')+' ')+m.home_so+'-'+m.away_so+'</small>':'';\n  return '<div class=\"sc\">'+m.home_score+' - '+m.away_score+so+'</div>';\n}\nfunction matchRow(m,showDate){\n  const hw=m.completed&&(m.home_score>m.away_score||(m.home_score===m.away_score&&m.home_so>m.away_so));\n  const aw=m.completed&&(m.away_score>m.home_score||(m.home_score===m.away_score&&m.away_so>m.home_so));\n  const t=showDate?md(m.kickoff)+'<br>'+(m.state==='pre'?hm(m.kickoff):statusText(m)):statusText(m)+(m.state==='pre'?'':'<br>'+hm(m.kickoff));\n  return '<a class=\"m\" href=\"#/m/'+m.id+'\"><div class=\"t\">'+t+'</div><div class=\"tm h'+(hw?' w':'')+'\"><span>'+esc(TN(m.home_name))+'</span>'+logo(m.home_id)+'</div>'+scoreCell(m)+'<div class=\"tm'+(aw?' w':'')+'\">'+logo(m.away_id)+'<span>'+esc(TN(m.away_name))+'</span></div></a>';\n}\nfunction stageLabel(m){const s=STAGE[m.stage]||'';const leg=m.leg?(L(' · 第'+m.leg+'回合',' · Leg '+m.leg)):'';return s?(s+leg):''}\n\n// ---------- views ----------\nasync function vHome(dstr){\n  navOn('home');setHead((T('纯净球讯')));\n  const today=new Date();today.setHours(0,0,0,0);\n  const d=dstr?parseYmd(dstr):today;\n  let strip='<div class=\"dates\">';\n  for(let i=-7;i<=7;i++){const x=addDays(today,i);const on=ymd(x)===ymd(d);strip+='<a href=\"#/d/'+ymd(x)+'\" class=\"'+(on?'on':'')+'\">'+(i===0?(T('今天')):wk(x))+'<b>'+x.getDate()+'</b></a>'}\n  strip+='</div>';\n  app.innerHTML=strip+('<div class=\"loading\">'+T('加载中')+'…</div>');\n  const on=app.querySelector('.dates .on');if(on)on.scrollIntoView({inline:'center',block:'nearest'});\n  try{\n    const r=await api('/api/matches?from='+encodeURIComponent(d.toISOString())+'&to='+encodeURIComponent(addDays(d,1).toISOString()));\n    let html='';\n    if(FAV.length){const fm=r.matches.filter(m=>isFav(m.home_id)||isFav(m.away_id));\n      if(fm.length)html+='<div class=\"card\"><h3>'+L('★ 我关注的球队','★ My teams')+'</h3>'+fm.map(m=>matchRow(m)).join('')+'</div>';\n      if(ymd(d)===ymd(today))html+='<div class=\"card\" id=\"myteams\"><h3>'+L('我的球队 · 上一场 / 下一场','My teams · last / next')+'</h3><div class=\"loading\">'+T('加载中')+'…</div></div>';\n    }\n    for(const[k,zh]of LG){const ms=r.matches.filter(m=>m.league===k);if(!ms.length)continue;\n      html+='<div class=\"card\"><h3><a href=\"#/l/'+k+'/table\">'+zh+(ms[0].stage&&STAGE[ms[0].stage]?' · '+STAGE[ms[0].stage]:'')+'</a><a href=\"#/l/'+k+('/table\" class=\"muted\">'+T('积分榜')+' ›</a></h3>')+ms.map(m=>matchRow(m)).join('')+'</div>'}\n    app.innerHTML=strip+(html||'<div class=\"empty\">'+dayTitle(d)+(' '+T('没有比赛')+'</div>'));\n    const on2=app.querySelector('.dates .on');if(on2)on2.scrollIntoView({inline:'center',block:'nearest'});\n    if($('#myteams')){const fr=await api('/api/follow?teams='+FAV.map(f=>f.id).join(','),120e3).catch(()=>({teams:[]}));const box=$('#myteams');if(box)box.innerHTML=box.firstChild.outerHTML+fr.teams.map(t=>{const f=FAV.find(x=>x.id===t.id)||{};\n      const opp=m=>m.home_id===t.id?m.away_name:m.home_name;\n      const last=t.last?resPill(t.last,t.id)+' '+(t.last.home_id===t.id?t.last.home_score+'-'+t.last.away_score:t.last.away_score+'-'+t.last.home_score)+' '+L('对 ','vs ')+esc(TN(opp(t.last))):'';\n      const next=t.next?md(t.next.kickoff)+' '+hm(t.next.kickoff)+' '+L('对 ','vs ')+esc(TN(opp(t.next))):L('暂无赛程','No fixture');\n      return '<a class=\"fav-row\" href=\"#/t/'+t.id+'\"><span class=\"nm\">'+logo(t.id)+'<span>'+esc(TN(f.name||''))+'</span></span><span class=\"nx\">'+last+'<br>'+next+'</span></a>'}).join('')+calBar();bindCal()}\n  }catch(e){err(e)}\n}\nfunction vComps(){\n  navOn('comps');setHead((T('赛事')));\n  app.innerHTML='<div class=\"grid\">'+LG.map(([k,zh])=>'<a href=\"#/l/'+k+'/table\">'+zh+'<small>'+(CUP(k)?(T('积分榜 · 赛程 · 对阵')):(T('积分榜 · 赛程 · 球员')))+'</small></a>').join('')+'<a href=\"#/record\">'+L('📈 预测战绩','📈 Prediction record')+'<small>'+L('模型 vs 博彩赔率','Model vs bookmaker odds')+'</small></a></div>';\n}\nfunction leagueTabs(k,tab){\n  const t=[['table',(T('积分榜'))],['fixtures',(T('赛程'))],...(CUP(k)?[['sim',L('出线模拟','Odds')],['bracket',(T('淘汰赛'))]]:[['power',L('实力','Strength')]]),['players',(T('球员数据'))]];\n  return '<div class=\"tabs\">'+t.map(([id,zh])=>'<a class=\"'+(id===tab?'on':'')+'\" href=\"#/l/'+k+'/'+id+'\">'+zh+'</a>').join('')+'</div>';\n}\nasync function vLeague(k,tab,q){\n  navOn('comps');setHead(LZ[k]||k,true);\n  const tabs=leagueTabs(k,tab);\n  app.innerHTML=tabs+('<div class=\"loading\">'+T('加载中')+'…</div>');\n  try{\n    if(tab==='table')app.innerHTML=tabs+await standingsHTML(k);\n    else if(tab==='fixtures')await vFixtures(k,tabs,q);\n    else if(tab==='bracket')await vBracket(k,tabs,q);\n    else if(tab==='sim'&&CUP(k)){const hash=location.hash;const D=await api('/api/cupsim?league='+k,300e3);if(location.hash!==hash)return;app.innerHTML=tabs+cupSimHTML(D,k)}\n    else if(tab==='players')await vStats(q,k,tabs);\n    else if(tab==='power'&&!CUP(k)){const hash=location.hash;const content=await powerHTML(k,q);if(location.hash!==hash)return;app.innerHTML=tabs+content;document.getElementById('prediction-audit')?.scrollIntoView({block:'nearest'});gapRun()}\n  }catch(e){err(e)}\n}\n// Monte Carlo of the remaining fixtures (seeded, so the page shows the same numbers on every load)\nconst RELEG={'eng.1':3,'esp.1':3,'ita.1':3,'ger.1':2,'fra.1':2};\nfunction simSeason(r,k,N){\n  const ids=r.teams.map(t=>t.id);const ix={};ids.forEach((id,i)=>ix[id]=i);\n  for(const f of r.fix)for(const id of [f[1],f[2]])if(!(id in ix)){ix[id]=ids.length;ids.push(id)}\n  const n=ids.length,base=new Float64Array(n),gd=new Float64Array(n);\n  r.teams.forEach(t=>{base[ix[t.id]]=t.pts;gd[ix[t.id]]=t.gf-t.ga});\n  const m=r.fix.length,FH=new Int32Array(m),FA=new Int32Array(m),FW=new Float64Array(m),FD=new Float64Array(m);\n  r.fix.forEach((f,i)=>{FH[i]=ix[f[1]];FA[i]=ix[f[2]];FW[i]=f[3];FD[i]=f[3]+f[4]});\n  let s=12345;const rnd=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296};\n  const R=RELEG[k]||3,top=Math.min(4,n),first=new Float64Array(n),t4=new Float64Array(n),rel=new Float64Array(n),sum=new Float64Array(n),pts=new Float64Array(n),key=new Float64Array(n),ord=[...Array(n).keys()];\n  for(let it=0;it<N;it++){\n    pts.set(base);\n    for(let i=0;i<m;i++){const u=rnd();if(u<FW[i])pts[FH[i]]+=3;else if(u<FD[i]){pts[FH[i]]++;pts[FA[i]]++}else pts[FA[i]]+=3}\n    for(let i=0;i<n;i++){key[i]=pts[i]*1e4+gd[i]+rnd()*0.5;sum[i]+=pts[i]}\n    for(let i=1;i<n;i++){const v=ord[i],kv=key[v];let j=i-1;while(j>=0&&key[ord[j]]<kv){ord[j+1]=ord[j];j--}ord[j+1]=v}\n    first[ord[0]]++;for(let j=0;j<top;j++)t4[ord[j]]++;for(let j=n-R;j<n;j++)rel[ord[j]]++;\n  }\n  const names={};r.teams.forEach(t=>names[t.id]=t.name);\n  return ids.map((id,i)=>({id,name:names[id]||'',pts:sum[i]/N,first:first[i]/N,top4:t4[i]/N,rel:rel[i]/N})).sort((a,b)=>b.pts-a.pts);\n}\nfunction simHTML(r,k){\n  const N=10000,rows=simSeason(r,k,N),R=RELEG[k]||3;\n  const pc=x=>x===0?'<span class=\"muted\">–</span>':x<0.005?'<1%':x>0.995&&x<1?'>99%':Math.round(x*100)+'%';\n  const hl=(x,c)=>'<td style=\"'+(x>=0.5?'font-weight:700;color:'+c:'')+'\">'+pc(x)+'</td>';\n  let h='<div class=\"card\"><h3>'+L('赛季模拟','Season simulation')+' <span>'+L('剩余 '+r.fix.length+' 场模拟 1 万次',r.fix.length+' fixtures left, 10,000 runs')+'</span></h3><div class=\"scroll\"><table><tr><th>#</th><th class=\"l\">'+T('球队')+'</th><th>'+L('预计积分','Avg pts')+'</th><th>'+L('夺冠','Title')+'</th><th>'+L('前四','Top 4')+'</th><th>'+L('降级','Releg.')+'</th></tr>'+\n    rows.map((t,i)=>'<tr><td class=\"rk\">'+(i+1)+'</td><td class=\"tn\"><a href=\"#/t/'+t.id+'?league='+k+'&tab=power\">'+logo(t.id)+'<span>'+esc(TN(t.name))+'</span></a></td><td><b>'+Math.round(t.pts)+'</b></td>'+hl(t.first,'#16a34a')+hl(t.top4,'#16a34a')+hl(t.rel,'#dc2626')+'</tr>').join('')+'</table></div>';\n  h+='<div class=\"legend\">'+L('按每场的胜平负概率把剩下的比赛随机踢 1 万遍，统计每队拿冠军、进前四、降级的次数占比。积分相同时先比现有净胜球。「降级」只算直接降级的后 '+R+' 名'+(R===2?'，第 16 名的保级附加赛没有算进去':'')+'。「–」表示 1 万次里一次都没发生。','Each remaining match is played out 10,000 times using its win/draw/loss chances; the table shows how often each team wins the title, finishes top 4 or is relegated. Ties are split by current goal difference. Relegation counts the bottom '+R+' direct places'+(R===2?' (the 16th-place playoff is not included)':'')+'. \"–\" means it never happened in 10,000 runs.')+'</div></div>';\n  return h;\n}\n// ---------- why points differ from the rating ----------\n// Replays the played matches from the model itself many times, refits it each time exactly like the server does,\n// and records each team's points minus rating points: how big a gap chance alone produces.\nfunction gapFit(ms,k){const T={};const t=id=>T[id]??={n:0,gf:0,ga:0,att:1,def:1};let H=0,A=0;\n  let W=0;for(const m of ms){const q=m[4]??1;H+=q*m[2];A+=q*m[3];W+=q;const h=t(m[0]),a=t(m[1]);h.gf+=q*m[2];h.ga+=q*m[3];a.gf+=q*m[3];a.ga+=q*m[2]}\n  W=W||1;H=Math.max(.3,H/W);A=Math.max(.3,A/W);const L=Object.values(T);\n  for(let i=0;i<40;i++){for(const x of L)x.ea=x.ed=0;for(const m of ms){const q=m[4]??1,h=T[m[0]],a=T[m[1]];h.ea+=q*H*a.def;a.ea+=q*A*h.def;h.ed+=q*A*a.att;a.ed+=q*H*h.att}\n    for(const x of L){x.att=(x.gf+k)/(x.ea+k);x.def=(x.ga+k)/(x.ed+k)}const ma=L.reduce((s,x)=>s+x.att,0)/L.length,md=L.reduce((s,x)=>s+x.def,0)/L.length;for(const x of L){x.att/=ma;x.def/=md}}\n  return{H,A,T}}\nfunction gapPois(l){const p=[];let f=Math.exp(-l);for(let i=0;i<=10;i++){p.push(f);f*=l/(i+1)}return p}\nfunction gapWDL(lh,la){const ph=gapPois(lh),pa=gapPois(la);let w=0,d=0,l=0;for(let i=0;i<11;i++)for(let j=0;j<11;j++){const p=ph[i]*pa[j];if(i>j)w+=p;else if(i===j)d+=p;else l+=p}const s=w+d+l;return[w/s,d/s,l/s]}\nfunction gapSim(D,N){\n  const mo=D.model,fx=D.matches.map(m=>[m.h,m.a]),lam=fx.map(([h,a])=>{const x=mo.T[h]||[1,1],y=mo.T[a]||[1,1];return[mo.H*x[0]*y[1],mo.A*y[0]*x[1]]});\n  let s=4242;const rnd=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296};\n  const pois=l=>{const L0=Math.exp(-l);let k=0,p=rnd();while(p>L0){k++;p*=rnd()}return k};\n  // with an xG blend the fit also sees xG: draw each side's chances around its expected goals, then goals from the chances\n  const gam=l=>{let g=0;for(let i=0;i<4;i++)g-=Math.log(1-rnd());return l*g/4};\n  const out={};const ids=Object.keys(mo.T);ids.forEach(id=>out[id]=[]);const mx=[];\n  for(let it=0;it<N;it++){\n    const ms=fx.map(([h,a],i)=>{let[lh,la]=lam[i];let xh=lh,xa=la;if(mo.w){xh=gam(lh);xa=gam(la)}const hg=pois(mo.w?xh:lh),ag=pois(mo.w?xa:la);return[h,a,hg,ag,(1-mo.w)*hg+mo.w*xh,(1-mo.w)*ag+mo.w*xa]});\n    const M=gapFit(ms.map(m=>[m[0],m[1],m[4],m[5]]).concat((mo.pm||[]).map(p=>[p[0],p[1],p[2],p[3],mo.wp])),mo.k),g={};\n    for(const m of ms){const x=M.T[m[0]],y=M.T[m[1]],p=gapWDL(M.H*x.att*y.def,M.A*y.att*x.def),r=m[2]>m[3]?0:m[2]===m[3]?1:2;\n      (g[m[0]]??=[0])[0]+=[3,1,0][r]-(3*p[0]+p[1]);(g[m[1]]??=[0])[0]+=[0,1,3][r]-(3*p[2]+p[1])}\n    let big=0;for(const id of ids){const v=g[id]?g[id][0]:0;out[id].push(v);big=Math.max(big,Math.abs(v))}mx.push(big)}\n  const all=[].concat(...Object.values(out)),sd=Math.sqrt(all.reduce((a,x)=>a+x*x,0)/(all.length||1));\n  return{N,sd,out,mx,all}}\nfunction gapRare(S,id,d){const v=S.out[id]||[];if(!v.length)return null;return v.filter(x=>d>=0?x>=d-1e-9:x<=d+1e-9).length/v.length}\nconst gapPc=x=>x==null?'–':x===0?'<0.3%':x<0.01?'<1%':Math.round(x*100)+'%';\nfunction gapSimHTML(D,S,t){\n  const n=D.teams.length,d=t?t.diff:null,thr=Math.max(3,Math.abs(D.teams[0].diff),Math.abs(D.teams[n-1].diff));\n  const actual=D.teams.filter(x=>Math.abs(x.diff)>=5).length,exp5=S.all.filter(x=>Math.abs(x)>=5).length/S.N;\n  const anyBig=S.mx.filter(x=>x>=thr-1e-9).length/S.N;\n  let h=L('把这 '+D.n+' 场比赛按模型自己的概率重踢 '+S.N+' 遍（每遍都重新算实力，和真实计算方式一样），只靠运气产生的差值：','The '+D.n+' matches were replayed '+S.N+' times from the model\\'s own chances (ratings refitted each time, exactly as for real), so all gaps there come from chance alone:')+\n    '<br>· '+L('一般球队的差值在 ±'+(1.645*S.sd).toFixed(1)+' 分以内（九成的情况）','A typical gap stays within ±'+(1.645*S.sd).toFixed(1)+' points (90% of cases)')+\n    '<br>· '+L('|差值| ≥ 5 分的球队，平均每次 '+exp5.toFixed(1)+' 支；这个联赛现在实际有 '+actual+' 支','Teams with a gap of 5+ points: '+exp5.toFixed(1)+' per replay on average; this league has '+actual+' now');\n  if(t){const p=gapRare(S,t.id,d);h+='<br>· <b>'+esc(TN(t.name||''))+'</b> '+L((d>=0?'多拿':'少拿')+' '+Math.abs(d).toFixed(1)+' 分：只靠运气达到这个程度的概率约 '+gapPc(p),(d>=0?'+':'')+d.toFixed(1)+': chance alone gets this far in about '+gapPc(p)+' of replays')+\n    (p!=null&&p<0.05?L('，很少见。这说明不能只说「运气」：下面列出了具体是哪些比赛、哪些因素换来的这些分。',' — rare, so \"luck\" alone is not an answer; the matches and factors are listed below.'):L('，在正常的运气范围内。',' — within normal luck.'))}\n  h+='<br>· '+L('全联赛至少一支球队差值达到 '+thr.toFixed(1)+' 分的概率：'+gapPc(anyBig),'Chance that at least one team reaches '+thr.toFixed(1)+': '+gapPc(anyBig));\n  return h}\nfunction gapMatchRow(D,m,id,nm){\n  const h=m.h===id,i=h?0:1,o=1-i,gf=h?m.hg:m.ag,ga=h?m.ag:m.hg,P=gf>ga?3:gf===ga?1:0;\n  const q=m.wf,pw=q?(h?q[0]:q[2]):null,e=q?3*pw+q[1]:null,x=q?P-e:null;\n  const ch=[],c=(t,bad)=>ch.push('<span class=\"pill\" style=\"'+(bad?'background:#fdecea;color:#c2412d':'')+'\">'+t+'</span>');\n  if(gf>ga&&gf-ga===1)c(L('一球小胜','Won by 1'));if(ga>gf&&ga-gf===1)c(L('一球惜败','Lost by 1'),1);\n  if(m.late){const P0=m.late[i]>m.late[o]?3:m.late[i]===m.late[o]?1:0;if(P!==P0)c(L(D.late+\"' 后进球 \"+(P>P0?'+':'')+(P-P0)+' 分',\"Goals from \"+D.late+\"': \"+(P>P0?'+':'')+(P-P0)+' pts'),P<P0)}\n  if(m.pen[i])c(L('点球进 '+m.pen[i],'Pen scored '+m.pen[i]));if(m.pen[o])c(L('被罚进点球 '+m.pen[o],'Pen conceded '+m.pen[o]),1);\n  if(m.pm[o])c(L('对手罚丢点球','Opp. missed pen'));if(m.pm[i])c(L('罚丢点球','Missed pen'),1);\n  for(const r of m.red){const mn=r[1]==null?'':' '+Math.floor(r[1])+(r[1]%1?\"+\"+Math.round(r[1]%1*100):'')+\"'\";if(r[0]===o)c(L('对手红牌','Opp. red')+mn);else c(L('本队红牌','Own red')+mn,1)}\n  if(m.og[i])c(L('对手乌龙 '+m.og[i],'Opp. own goal '+m.og[i]));\n  if(m.cp){const cw=h?m.cp[0]:m.cp[2],cl=h?m.cp[2]:m.cp[0];if(P===3&&cw<0.4)c(L('机会不占优仍赢','Won without the better chances'));if(P===0&&cl<0.4)c(L('机会占优却输','Lost despite better chances'),1)}\n  const so=m.sot[0]!=null?m.sot[i]+'-'+m.sot[o]:'–',sh=m.s[0]!=null?m.s[i]+'-'+m.s[o]:'–',cx=m.cx?(m.cx[i].toFixed(1)+'-'+m.cx[o].toFixed(1)):'–';\n  const ce=m.cp?(3*(h?m.cp[0]:m.cp[2])+m.cp[1]):null;\n  return '<tr><td class=\"l\" style=\"white-space:normal;min-width:120px;max-width:160px;line-height:1.6\"><a href=\"#/m/'+m.id+'\">'+md(m.d)+' '+(h?L('主','H'):L('客','A'))+' '+esc(TN(nm))+'</a><div>'+ch.join('')+'</div></td><td><a href=\"#/m/'+m.id+'\"><b style=\"color:'+(P===3?'var(--win)':P===0?'var(--lose)':'var(--draw)')+'\">'+gf+'-'+ga+'</b></a></td><td style=\"'+(x==null?'':x>=0.5?'color:#16a34a;font-weight:700':x<=-0.5?'color:#dc2626;font-weight:700':'')+'\">'+(x==null?'–':(x>0?'+':'')+x.toFixed(1))+'</td><td>'+(q?Math.round(pw*100)+'%':'–')+(m.pre?'<br><span class=\"muted\">'+L('记录 ','saved ')+Math.round((h?m.pre[0]:m.pre[2])*100)+'%</span>':'')+'</td><td>'+(q?e.toFixed(1):'–')+'</td><td>'+sh+'<br><span class=\"muted\">'+so+'</span></td><td>'+cx+(ce!=null?'<br><span class=\"muted\">'+ce.toFixed(1)+'</span>':'')+'</td></tr>'}\nfunction gapTeamHTML(D,t,k,q){\n  const N=D.norms;\n  const names={};for(const x of D.teams)names[x.id]=x.name;\n  const ms=D.matches.filter(m=>m.h===t.id||m.a===t.id);\n  const sg=x=>(x>0?'+':'')+(+x).toFixed(1),pc=x=>x==null?'–':Math.round(x*100)+'%',pg=(x,n)=>n?(x/n).toFixed(1):'–';\n  const xgAll=t.nX>=t.gp*0.8&&t.nX>0,src=xgAll?'xG':L('射正','shots on target');\n  const lines=[];\n  lines.push(L('按实力，这 '+t.gp+' 场应得 <b>'+t.xpts.toFixed(1)+'</b> 分，实际 <b>'+t.pts+'</b> 分（'+sg(t.diff)+'）。','On ratings, these '+t.gp+' matches were worth <b>'+t.xpts.toFixed(1)+'</b> points; the team has <b>'+t.pts+'</b> ('+sg(t.diff)+').'));\n  if(t.wf&&t.wf.n)lines.push(L('只用每场比赛<b>之前</b>的数据来预测（不看这场和之后的结果）：其中 '+t.wf.n+' 场赛前应得 <b>'+t.wf.xpts.toFixed(1)+'</b> 分，实际 <b>'+t.wf.pts+'</b> 分（'+sg(t.wf.diff)+'）。'+(t.wf.n<t.gp?'前 '+(t.gp-t.wf.n)+' 场之前比赛太少，没有预测。':''),'Predicting each match only from matches played <b>before</b> it: over '+t.wf.n+' matches the pre-match expectation was <b>'+t.wf.xpts.toFixed(1)+'</b>, actual <b>'+t.wf.pts+'</b> ('+sg(t.wf.diff)+').'+(t.wf.n<t.gp?' The first '+(t.gp-t.wf.n)+' had too little data to predict.':'')));\n  if(t.xc!=null){const dd=t.xc-t.xpts;lines.push(L('只看每场创造和放出的机会（'+src+'），应得 <b>'+t.xc.toFixed(1)+'</b> 分','Going only by the chances created and allowed in each match ('+src+'), the points due are <b>'+t.xc.toFixed(1)+'</b>')+\n    (Math.abs(dd)<1.5?L('，和实力分基本一致：评分并没有漏看这队踢得好的地方，多出的分不是靠多创造机会换来的。','. That matches the rating, so the rating is not missing how well the team plays; the extra points did not come from creating more.'):\n     dd>0?L('，比实力分高 '+dd.toFixed(1)+'：这队实际踢得比评分认为的更好，评分可能低估了它（比赛越多会越准）。',', '+dd.toFixed(1)+' above the rating: the team has played better than its rating says, so it may be underrated (this corrects as matches add up).'):\n     L('，比实力分低 '+(-dd).toFixed(1)+'：按机会算，这队的表现其实还不如实力分。',', '+(-dd).toFixed(1)+' below the rating: on chances the team has been worse than its rating.')))}\n  if(Math.abs(t.shrink)>=0.5)lines.push(L('其中约 '+sg(t.shrink)+' 分来自模型的谨慎：为了让预测更稳，模型会参考上赛季的表现，并把每队实力往联赛平均拉一点。','About '+sg(t.shrink)+' of it comes from the model\\'s caution: to predict more reliably it also weighs last season and pulls every team a little toward average.'));\n  const w1=t.one[0],d1=t.one[1],l1=t.one[2],close=w1+d1+l1;\n  if(close)lines.push(L('相差一球以内的比赛 '+close+' 场：<b>'+w1+' 胜 '+d1+' 平 '+l1+' 负</b>。这类比赛结果最接近抛硬币，长期战绩通常会回到五五开附近。',close+' matches within one goal: <b>W'+w1+' D'+d1+' L'+l1+'</b>. These are closest to a coin flip and records in them tend to even out.'));\n  const fa=xgAll?t.gAboveX:t.gAbove,sv=xgAll?(t.nOT>=t.gp*0.8?t.keepOT:t.gSavedX):t.gSaved;\n  if(xgAll&&t.nOT>=t.gp*0.8)lines.push(L('射门：机会值 '+t.xgf.toFixed(1)+' 球（xG），实际进 '+(t.gf-t.ogf)+' 球（'+sg(fa)+'）。门将：对手射正的质量值 '+t.ota.toFixed(1)+' 球（xGOT），实际只丢 '+(t.ga-t.oga)+' 球，门将多扑出约 <b>'+sg(sv)+'</b> 球。','Shooting: chances worth '+t.xgf.toFixed(1)+' xG, '+(t.gf-t.ogf)+' scored ('+sg(fa)+'). Keeper: shots on target faced worth '+t.ota.toFixed(1)+' (xGOT), '+(t.ga-t.oga)+' conceded, so about <b>'+sg(sv)+'</b> saved above average.'));\n  else if(fa!=null)lines.push(L('射门转化：比'+(xgAll?' xG ':'联赛平均转化率')+'多进 <b>'+sg(fa)+'</b> 球；门将和防守：比'+(xgAll?'对手 xG':'按对手射正的联赛平均')+'少丢 <b>'+sg(sv)+'</b> 球。','Finishing: <b>'+sg(fa)+'</b> goals vs '+(xgAll?'xG':'the league conversion rate')+'; keeping: <b>'+sg(sv)+'</b> goals saved vs '+(xgAll?'opponents\\' xG':'the league rate on shots on target faced')+'.'));\n  if(fa!=null&&close){const tot=fa+sv;if(tot>=1.5&&w1>=l1+3)lines.push(L('关键在于这多出来的约 '+tot.toFixed(1)+' 球大多落在一球比赛里：1-0、2-1 这种比赛，多进一球或少丢一球就是 2 分左右的差别，所以几个球就能换来很多分。','The key: these ~'+tot.toFixed(1)+' extra goals mostly landed in one-goal games, where a single goal is worth about 2 points, so a few goals bought many points.'));\n    else if(tot<=-1.5&&l1>=w1+3)lines.push(L('关键在于少进 / 多丢的约 '+(-tot).toFixed(1)+' 球大多落在一球比赛里，一个球就是 2 分左右的差别。','The key: the ~'+(-tot).toFixed(1)+' goals missing mostly fell in one-goal games, where one goal is worth about 2 points.'))}\n  if(xgAll&&N.spPg!=null)lines.push(L('定位球：场均定位球 xG '+pg(t.spf,t.nX)+'（联赛平均 '+N.spPg+'），被定位球 xG '+pg(t.spa,t.nX)+'。','Set pieces: '+pg(t.spf,t.nX)+' set-play xG per game (league '+N.spPg+'), '+pg(t.spa,t.nX)+' against.'));\n  const ex=[];if(t.late)ex.push(L(D.late+\"' 后的进球净\"+(t.late>0?'多拿':'少拿')+' '+Math.abs(t.late)+' 分',\"goals from \"+D.late+\"' on: \"+(t.late>0?'+':'')+t.late+' pts'));\n  if(t.pen[0]||t.pen[1])ex.push(L('点球 进 '+t.pen[0]+' / 被进 '+t.pen[1],'penalties '+t.pen[0]+' for / '+t.pen[1]+' against'));\n  if(t.pm[1])ex.push(L('对手罚丢点球 '+t.pm[1]+' 次','opponents missed '+t.pm[1]+' pen(s)'));\n  if(t.red[0]||t.red[1])ex.push(L('对手红牌 '+t.red[0]+' 张 / 本队 '+t.red[1]+' 张','red cards: opponents '+t.red[0]+', own '+t.red[1]));\n  if(t.ogf)ex.push(L('对手乌龙 '+t.ogf+' 个','opponents\\' own goals '+t.ogf));\n  if(ex.length)lines.push(L('其他：','Other: ')+ex.join(L('；','; '))+L('。','.'));\n  // evidence vs league norms\n  const row=(a,b,c,note)=>'<tr><td class=\"l\" style=\"white-space:normal\">'+a+(note?'<div class=\"muted\">'+note+'</div>':'')+'</td><td><b>'+b+'</b></td><td>'+c+'</td></tr>';\n  let ev='<div class=\"scroll\"><table class=\"pv gapev\"><tr><td class=\"l\">'+L('指标','Measure')+'</td><td>'+esc(TN(t.name||''))+'</td><td>'+L('联赛平均','League')+'</td></tr>'+\n    row(L('场均射门 / 被射门','Shots for / against pg'),pg(t.sh,t.nS)+' / '+pg(t.sha,t.nS),N.shPg??'–',L('机会多少','Volume'))+\n    row(L('场均射正 / 被射正','On target for / against pg'),pg(t.sot,t.nS)+' / '+pg(t.sota,t.nS),N.sotPg??'–','')+\n    (t.nX?row('xG / '+L('被 xG','xG against')+L('（场均）',' pg'),pg(t.xgf,t.nX)+' / '+pg(t.xga,t.nX),N.xgPg??'–',L('机会质量，公认的「应进球数」','Chance quality (expected goals)'))+\n      row(L('定位球 xG / 被定位球 xG（场均）','Set-play xG for / against pg'),pg(t.spf,t.nX)+' / '+pg(t.spa,t.nX),N.spPg??'–',L('角球、任意球等定位球创造的机会','Chances from corners, free kicks etc.')):'')+\n    (t.nOT?row(L('门将多扑出（对手 xGOT − 失球）','Keeper: goals saved vs xGOT'),sg(t.keepOT),'0',L('正数说明门将扑出了比平均更多的球','Positive = keeper saved more than average')):'')+\n    row(L('射正转化率','Goals per shot on target'),pc(t.conv),pc(N.conv),L('明显高于平均多半难持续','Far above average rarely lasts'))+\n    row(L('门将扑救率','Save rate'),pc(t.save),pc(N.conv==null?null:1-N.conv),L('同上，常随时间回落','Same; usually drifts back'))+\n    row('PDO',t.conv!=null&&t.save!=null?Math.round((t.conv+t.save)*100):'–',100,L('转化率 + 扑救率，常用的运气指标，长期会回到 100','Conversion + save rate, a common luck gauge; tends to 100'))+\n    row(L('一球以内 胜-平-负','Within 1 goal W-D-L'),w1+'-'+d1+'-'+l1,pc(N.one)+L(' 的比赛',' of games'),L('接近抛硬币','Close to coin flips'))+\n    '</table></div>';\n  // matches, most extra points first\n  const pts=m=>{if(!m.wf)return -99;const h=m.h===t.id,gf=h?m.hg:m.ag,ga=h?m.ag:m.hg;return(gf>ga?3:gf===ga?1:0)-(3*(h?m.wf[0]:m.wf[2])+m.wf[1])};\n  const list=ms.slice().sort((a,b)=>pts(b)-pts(a));\n  const tb='<div class=\"scroll\"><table class=\"pv gapms\"><tr><td class=\"l\">'+L('比赛（按多拿的分排序）','Match (most extra points first)')+'</td><td>'+L('比分','Score')+'</td><td>'+L('多拿','+/-')+'</td><td>'+L('赛前<br>胜率','Win %')+'</td><td>'+L('应得','xPts')+'</td><td>'+L('射门<br>射正','Shots<br>on tgt')+'</td><td>'+(xgAll?'xG':L('机会','Chances'))+'<br>'+L('机会应得','xPts')+'</td></tr>'+\n    list.map(m=>gapMatchRow(D,m,t.id,names[m.h===t.id?m.a:m.h]||'')).join('')+'</table></div>';\n  return '<div class=\"card\" id=\"gap\"><h3>'+L('为什么','Why')+' '+esc(TN(t.name||''))+' '+L(t.diff>=0?'比实力多拿 '+t.diff.toFixed(1)+' 分':'比实力少拿 '+(-t.diff).toFixed(1)+' 分',(t.diff>=0?'+':'')+t.diff.toFixed(1)+' vs rating')+' <span><a href=\"'+esc(powerLink('#/l/'+k+'/power',q,'t',null))+'\">'+L('关闭','Close')+' ✕</a></span></h3>'+\n    '<div style=\"padding:8px 12px;line-height:1.7\">'+lines.map(x=>'· '+x).join('<br>')+'<div id=\"gapsimT\" class=\"muted\" style=\"margin-top:6px\">'+L('正在模拟运气范围…','Simulating the range of luck…')+'</div></div>'+ev+tb+\n    '<div class=\"legend\">'+L('「赛前胜率」「应得」「多拿」只用这场比赛之前已经踢完的比赛来算，不包含这场和之后的结果；开季时参考上赛季；「–」表示之前的比赛太少。「记录」是当时开赛前保存下来的预测（从现在起开始保存）。「机会」是双方的 '+src+(xgAll?'':'（射正 × 联赛平均转化率 '+pc(N.conv)+'）')+'，「机会应得」是按这些机会算的应得分（Understat 等网站用的同一方法）。红色标签是对本队不利的情况。','Win %, xPts and +/- use only matches finished before that match (no later results); \"–\" means too little data then. \"saved\" is the prediction stored before kickoff (stored from now on). Chances are both sides\\' '+src+(xgAll?'':' (shots on target × league conversion '+pc(N.conv)+')')+'; the second figure is the points those chances were worth (the method sites like Understat use). Red tags went against the team.')+'</div></div>'}\nfunction gapLeagueHTML(D,k,q){\n  const sg=x=>(x>0?'+':'')+(+x).toFixed(1),dc=x=>x>=2?'color:#16a34a':x<=-2?'color:#dc2626':'';\n  return '<div class=\"card\"><h3>'+L('差值从哪来（全联赛）','Where the gaps come from')+'<span>'+L('点球队看逐场','Tap a team')+'</span></h3><div class=\"scroll\"><table><tr><th class=\"l\">'+T('球队')+'</th><th>'+L('差值','+/-')+'</th><th>'+L('比机会<br>多拿','vs<br>chances')+'</th><th>'+L('一球内<br>胜-平-负','≤1 goal<br>W-D-L')+'</th><th>PDO</th><th>'+L(D.late+\"'后\",D.late+\"'+\")+'</th><th>'+L('点球<br>进-被进','Pens<br>F-A')+'</th><th>'+L('红牌<br>对手-本队','Reds<br>opp-own')+'</th></tr>'+\n    D.teams.map(t=>'<tr><td class=\"tn\"><a href=\"'+esc(powerLink('#/l/'+k+'/power',q,'t',t.id))+'\">'+logo(t.id)+'<span>'+esc(TN(t.name||''))+'</span></a></td><td style=\"'+dc(t.diff)+'\"><a href=\"'+esc(powerLink('#/l/'+k+'/power',q,'t',t.id))+'\"><b>'+sg(t.diff)+'</b></a></td><td style=\"'+(t.xc==null?'':dc(t.pts-t.xc))+'\">'+(t.xc==null?'–':sg(t.pts-t.xc))+'</td><td>'+t.one.join('-')+'</td><td>'+(t.conv!=null&&t.save!=null?Math.round((t.conv+t.save)*100):'–')+'</td><td>'+(t.late?sg(t.late).replace('.0',''):'0')+'</td><td>'+t.pen[0]+'-'+t.pen[1]+'</td><td>'+t.red[0]+'-'+t.red[1]+'</td></tr>').join('')+'</table></div>'+\n    '<div class=\"legend\">'+L('「比机会多拿」= 实际积分 − 按每场 xG / 射正算的应得分，越大说明越靠把握机会和门将。PDO = 射正转化率 + 扑救率，联赛平均 100，明显偏离通常会回归。「'+D.late+\"'后」是第 \"+D.late+' 分钟以后的进球让本队多拿（+）或丢掉（−）的分数。','\"vs chances\" = points minus the points due on each match\\'s xG / shots on target; higher means more from finishing and goalkeeping. PDO = conversion + save rate, league average 100; big deviations usually regress. \"'+D.late+\"'+\\\" is points won (+) or lost (−) by goals from the \"+D.late+\"th minute on.\")+'</div>'+\n    '<div id=\"gapsim\" style=\"padding:8px 12px 12px;line-height:1.7;border-top:1px solid var(--line)\" class=\"muted\">'+L('正在模拟运气范围…','Simulating the range of luck…')+'</div></div>'}\nconst GAPS={};let GAPNOW=null;\n// the replay takes a moment, so it runs after the page is drawn and fills in its two placeholders\nfunction gapRun(){const g=GAPNOW;if(!g)return;setTimeout(()=>{try{const key=g.D.league+':'+g.D.n;const S=GAPS[key]||(GAPS[key]=gapSim(g.D,300));\n  const a=document.getElementById('gapsim');if(a)a.innerHTML=gapSimHTML(g.D,S,null);const b=document.getElementById('gapsimT');if(b&&g.t)b.innerHTML=gapSimHTML(g.D,S,g.t)}catch(e){}},30)}\nfunction predictionSampleNote(n) {\n  return n < 30 ? L('样本不足（'+n+' 场），仅供参考','Small sample ('+n+' matches), for reference only') : '';\n}\n\nfunction predictionAccuracyHTML(audit) {\n  const caption = L('历史预测命中率', 'Historical prediction accuracy');\n  if (!audit) return '<div class=\"card\"><h3>'+caption+'</h3><div class=\"empty\">'+L('预测对账暂时无法加载','Prediction audit is temporarily unavailable')+'</div></div>';\n  const total = {n:0,model:0,table:0,modelBrierSum:0,tableBrierSum:0,baseBrierSum:0};\n  const score = (sum,n) => n && Number.isFinite(sum) ? (sum/n).toFixed(4) : '—';\n  const rate = (hits,n) => n ? (100*hits/n).toFixed(1)+'%' : '—';\n  const row = (label,s,showNote=true) => '<tr><th scope=\"row\" class=\"l\">'+esc(label)+'</th><td>'+s.n+'</td><td>'+rate(s.model,s.n)+'</td><td>'+rate(s.table,s.n)+'</td>'+\n    '<td>'+score(s.modelBrierSum,s.n)+'</td><td>'+score(s.tableBrierSum,s.n)+'</td><td>'+score(s.baseBrierSum,s.n)+'</td><td class=\"l\">'+(showNote?predictionSampleNote(s.n):'')+'</td></tr>';\n  const leagues = Object.entries(audit.leagues).map(([key,s]) => {\n    for (const field of Object.keys(total)) total[field]+=s[field];\n    return row(LZ[key]||key,s);\n  });\n  return '<div class=\"card\"><h3>'+caption+' <span><a href=\"#/record\">'+L('完整战绩 · 对比赔率 ›','Full record vs odds ›')+'</a></span></h3><div class=\"scroll\"><table><thead><tr><th rowspan=\"2\" class=\"l\">'+L('联赛','League')+'</th><th rowspan=\"2\">'+T('比赛')+'</th><th colspan=\"2\">'+L('命中率','Accuracy')+'</th><th colspan=\"3\">'+L('Brier 分数 ↓','Brier score ↓')+'</th><th rowspan=\"2\" class=\"l\">'+L('样本说明','Sample note')+'</th></tr><tr><th>'+L('模型胜平负','Model W/D/L')+'</th><th>'+L('按积分榜猜','Table pick')+'</th><th>'+L('模型','Model')+'</th><th>'+L('积分榜','Table')+'</th><th>'+L('基准线','Baseline')+'</th></tr></thead><tbody>'+\n    row(L('五大联赛合计','Top five leagues combined'),total,false)+leagues.join('')+'</tbody></table></div><div class=\"legend\">'+\n    L('Brier 分数衡量概率给得准不准，比命中率更稳定。取值 0–2，越低越好。积分榜猜法把选中的赛果赋为 100%。基准线按该联赛更早 UTC 比赛日的主胜、平、客胜比例计算，含往季；没有历史比赛时各取三分之一。',\n      'The Brier score measures how accurate the probabilities are and is more stable than hit rate. It ranges from 0 to 2. Lower is better. The table assigns 100% to its pick. The baseline uses this league’s home win, draw and away win frequencies on earlier UTC matchdays, including prior seasons. With no history, each gets one third.')+\n    '<br>'+L('回测参数用本赛季数据选定，命中率可能略偏高。','Backtest parameters were selected using this season’s data, so the hit rate may be slightly optimistic.')+\n    '<br>'+L('两种猜法统计同一批已完赛比赛，包括实时保存的预测，以及本赛季开始保存前的回测。英超、德甲、意甲、法甲的回测把进球和 xG 各计 50%，某场缺任一方 xG 时，该场只计进球；西甲只计进球。每次预测只用更早 UTC 比赛日的赛果，并按 0.4 权重计入上赛季进球。模型取概率最高的赛果，并列时按主胜、平、客胜的顺序取第一项。积分榜猜法按当季比赛日前的场均积分选胜方，未出赛按 1.35 分计算，同分选主队。平局计入命中率。',\n      'Both rates cover the same finished matches, combining live snapshots with walk-forward backtests from before recording began this season. England, Germany, Italy and France weight goals and xG equally, using goals alone for any match missing either xG value. Spain uses goals only. Each forecast uses results from earlier UTC matchdays and gives last season’s goals a weight of 0.4. The model picks the most likely outcome, breaking ties in home win, draw, away win order. The table picks the team with more points per game before that UTC matchday in the same season, using 1.35 for teams yet to play and picking the home side on ties. Draws count in the accuracy calculation.')+'</div></div>';\n}\n\nfunction predictionTeamHTML(matches,id) {\n  const pc = p => (p/10).toFixed(1)+'%';\n  const points = p => (p/1000).toFixed(3);\n  const signed = p => (p>0?'+':'')+points(p);\n  let actual=0, expected=0;\n  const rows=[];\n  for (const [match,kickoff,home,away,hn,an,hg,ag,[hw,d,aw],source] of matches) {\n    if (home!==id&&away!==id) continue;\n    const h=home===id, w=h?hw:aw, l=h?aw:hw, gf=h?hg:ag, ga=h?ag:hg;\n    const x=3*w+d, p=gf>ga?3:gf===ga?1:0;\n    actual+=p; expected+=x;\n    rows.push('<tr><td class=\"l\"><a href=\"#/m/'+encodeURIComponent(match)+'\">'+new Date(Date.parse(kickoff)+8*3600000).toISOString().slice(0,10)+'</a></td><td class=\"l\">'+esc(TN(h?an:hn))+' · '+(h?L('主','H'):L('客','A'))+'</td><td>'+pc(w)+'</td><td>'+pc(d)+'</td><td>'+pc(l)+'</td><td>'+points(x)+'</td><td>'+gf+':'+ga+'</td><td>'+p+'</td><td>'+signed(1000*p-x)+'</td><td>'+(source==='live'?L('实时保存','Saved live'):L('回测','Backtest'))+'</td></tr>');\n  }\n  if (!rows.length) return '<div class=\"empty\">'+L('暂无已完赛的赛前预测记录','No saved predictions for finished matches')+'</div>';\n  const headers=[L('日期（北京时间）','Date (UTC+8)'),T('对手'),T('胜'),T('平'),T('负'),L('应得分','Expected pts'),T('比分'),L('实得分','Actual pts'),L('差值','Difference'),L('来源','Source')];\n  const count=L('共 '+rows.length+' 场',rows.length+(rows.length===1?' match':' matches'));\n  return ('<div class=\"legend\">'+count+'</div>')+'<div class=\"scroll\"><table><thead><tr>'+headers.map((label,i)=>'<th scope=\"col\"'+(i<2?' class=\"l\"':'')+'>'+label+'</th>').join('')+'</tr></thead><tbody>'+rows.reverse().join('')+\n    '</tbody><tfoot><tr><th colspan=\"5\" class=\"l\">'+L('合计','Total')+' · '+rows.length+'</th><td><b>'+points(expected)+'</b></td><td></td><td><b>'+actual+'</b></td><td><b>'+signed(1000*actual-expected)+'</b></td><td></td></tr></tfoot></table></div>';\n}\n\nfunction powerLink(base,q,key,value){\n  const next=new URLSearchParams(q);\n  if(value)next.set(key,value);else next.delete(key);\n  const s=next.toString(); return base+(s?'?'+s:'');\n}\nfunction sosOrder(teams,key){\n  const field=({left:'sosLeft',next5:'sosNext5',played:'sosPlayed',opp:'oppLeft'})[key];\n  return teams.slice().sort((a,b)=>(field?((b[field]??-Infinity)-(a[field]??-Infinity)):0)||a.rank-b.rank);\n}\nconst sosNumber=x=>x==null?'—':(x>=0?'+':'')+x.toFixed(2);\nfunction sosChip(value,label){\n  const color=value>=0.30?'var(--lose)':value>0.05?'color-mix(in srgb,var(--lose) 55%,var(--draw))':value<=-0.30?'var(--win)':value< -0.05?'color-mix(in srgb,var(--win) 55%,var(--draw))':'var(--draw)';\n  return '<span class=\"sos-chip\" style=\"border-color:'+color+';background:color-mix(in srgb,'+color+' 15%,transparent)\" title=\"'+sosNumber(value)+'\">'+esc(label)+'</span>';\n}\nconst sosSmall=()=>L('比赛太少，暂不计算','Too few matches to calculate');\nfunction sosHTML(r,k,q){\n  const base='#/l/'+k+'/power', options=[['left',L('剩余难度','Remaining difficulty')],['next5',L('未来 5 场难度','Next five difficulty')],['played',L('已赛难度','Played difficulty')],['opp',L('对手平均实力','Opponent rating')],['rank',L('实力排名','Strength rank')]];\n  const key=options.some(o=>o[0]===q.get('sos'))?q.get('sos'):'left';\n  const title='<h3>'+L('剩余赛程难度','Remaining schedule difficulty')+'</h3>';\n  const note='<div class=\"legend\">'+L('用当前实力，在相同主客场下，对联赛平均队的预期积分减去对实际对手的预期积分。正数代表比平均难，单位为分/场。只算联赛，不考虑欧战赛程密度和伤病。','Using current ratings at the same venue, subtract expected points against the actual opponent from expected points against an average side. Positive means harder, in points per game. League only. European fixture congestion and injuries are excluded.')+'</div>';\n  if(r.matches<40)return '<div class=\"card\">'+title+'<div class=\"empty\">'+sosSmall()+'</div>'+note+'</div>';\n  const schedule=new Map(r.sosFixtures.map(f=>[f[0],f]));\n  const field={left:'sosLeft',next5:'sosNext5',played:'sosPlayed',opp:'oppLeft',rank:'ppg'}[key];\n  const label=key==='rank'?L('实力（分/场）','Rating (PPG)'):options.find(o=>o[0]===key)[1];\n  const heads=['#',T('球队'),label+' ▼',L('剩余场数','Left')];\n  if(key!=='opp')heads.push(options[3][1]);\n  if(key!=='left')heads.push(L('剩余难度（分/场）','Difficulty (pts/game)'));\n  heads.push(L('未来 5 场','Next five'),L('预测积分','Proj. points'));\n  const difficulty=x=>'<td style=\"color:var('+(x>0?'--lose':x<0?'--win':'--ink')+')\">'+sosNumber(x)+'</td>';\n  const rows=sosOrder(r.teams,key).map(t=>{\n    const chips=t.next5.map(([id,opp,home])=>sosChip(schedule.get(id)[home?7:8],Array.from(r.abbr[opp]||opp).slice(0,3).join('')+' '+(home?L('主','H'):L('客','A')))).join('');\n    const link='#/t/'+t.id+'?league='+k+'&tab=power';\n    const opp='<td>'+(t.oppLeft?.toFixed(2)??'—')+'</td>';\n    const current=key==='rank'?'<td>'+t.ppg.toFixed(2)+'</td>':key==='opp'?opp:difficulty(t[field]);\n    return '<tr><td>'+t.rank+'</td><td class=\"tn\"><a href=\"'+link+'\">'+logo(t.id)+esc(TN(t.name))+'</a></td>'+current+'<td>'+t.left+'</td>'+(key==='opp'?'':opp)+(key==='left'?'':difficulty(t.sosLeft))+'<td>'+(chips||'—')+'</td><td>'+t.proj.toFixed(1)+'</td></tr>';\n  }).join('');\n  return '<div class=\"card\">'+title+'<label class=\"legend sos-control\">'+L('排序','Sort')+' <select onchange=\"location.hash=this.value\">'+options.map(([v,name])=>'<option value=\"'+esc(powerLink(base,q,'sos',v))+'\" '+(key===v?'selected':'')+'>'+name+'</option>').join('')+'</select></label><div class=\"scroll\"><table><tr>'+heads.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows+'</table></div>'+note+'</div>';\n}\nfunction trendHTML(data,id,q){\n  const t=data.teams[id], metrics=['ppg','att','def'], labels=[L('实力','Rating'),L('进攻','Attack'),L('防守','Defence')];\n  if(!t)return '<div class=\"card empty\">'+L('暂无实力数据','No ratings yet')+'</div>';\n  const base='#/t/'+id, idx=Math.max(0,metrics.indexOf(q.get('m'))), vs=q.get('vs'), other=vs!==id&&Object.hasOwn(data.teams,vs)?data.teams[vs]:null;\n  const mean=idx?100:data.per,n=data.pts.length, series=[t,...(other?[other]:[])];\n  const vals=series.flatMap(s=>s.r.map(row=>row[idx])).concat(mean);\n  const pad=Math.max(idx?1:0.04,(Math.max(...vals)-Math.min(...vals))*0.14),lo=Math.min(...vals)-pad,hi=Math.max(...vals)+pad;\n  const x=i=>42+268*i/Math.max(1,n-1), y=v=>140-114*(v-lo)/(hi-lo), fmt=v=>idx?String(v):v.toFixed(2);\n  const date=i=>i?data.pts[i].d.slice(5).split('-').map(Number).join('/'):L('赛季前','Preseason');\n  const caption=i=>date(i)+' · '+series.map(s=>TN(s.name)+' '+fmt(s.r[i][idx])+' (#'+s.r[i][3]+')').join(' · ');\n  const colors=['var(--acc)','var(--lose)'];\n  const options=Object.entries(data.teams).filter(([k])=>k!==id).sort((a,b)=>TN(a[1].name).localeCompare(TN(b[1].name)));\n  const params=new URLSearchParams(q);params.set('league',data.league);params.set('m',metrics[idx]);\n  let svg='<svg viewBox=\"0 0 350 170\" style=\"width:100%;height:180px;color:var(--sub)\" aria-label=\"'+L('实力走势','Strength trend')+'\"><g font-size=\"10\" fill=\"currentColor\">';\n  svg+='<path d=\"M40 '+y(mean)+' H312\" fill=\"none\" stroke=\"currentColor\" stroke-dasharray=\"4 3\"/><text x=\"42\" y=\"'+(y(mean)-4)+'\">'+L('联赛平均','League average')+' '+fmt(mean)+'</text>';\n  for(const value of [hi,lo])svg+='<text x=\"36\" text-anchor=\"end\" y=\"'+y(value)+'\">'+(idx?Math.round(value):fmt(value))+'</text>';\n  for(const i of new Set([0,Math.round((n-1)/3),Math.round(2*(n-1)/3),n-1]))svg+='<text text-anchor=\"middle\" x=\"'+x(i)+'\" y=\"162\">'+date(i)+'</text>';\n  series.forEach((s,j)=>{svg+='<polyline fill=\"none\" stroke=\"'+colors[j]+'\" stroke-width=\"2\" points=\"'+s.r.map((row,i)=>x(i)+','+y(row[idx])).join(' ')+'\"/>'+s.r.map((row,i)=>'<circle cx=\"'+x(i)+'\" cy=\"'+y(row[idx])+'\" r=\"2\" fill=\"'+colors[j]+'\"/>').join('')});\n  for(let i=0;i<n;i++){\n    const a=i?(x(i-1)+x(i))/2:0,b=i===n-1?350:(x(i)+x(i+1))/2;\n    svg+='<rect x=\"'+a+'\" width=\"'+(b-a)+'\" height=\"170\" fill=\"transparent\" data-trend=\"'+esc(caption(i))+'\"><title>'+esc(caption(i))+'</title></rect>';\n  }\n  svg+='</g></svg>';\n  return '<div class=\"card\"><h3>'+L('实力走势 · 只算联赛','Strength trend · league only')+'</h3><div class=\"tabs\">'+metrics.map((m,i)=>'<a class=\"'+(idx===i?'on':'')+'\" href=\"'+esc(powerLink(base,params,'m',m))+'\">'+labels[i]+'</a>').join('')+'</div><label class=\"legend sos-control\">'+L('对比','Compare')+' <select onchange=\"location.hash=this.value\"><option value=\"'+esc(powerLink(base,params,'vs',null))+'\">'+L('无','None')+'</option>'+options.map(([k,s])=>'<option value=\"'+esc(powerLink(base,params,'vs',k))+'\" '+(other===s?'selected':'')+'>'+esc(TN(s.name))+'</option>').join('')+'</select></label><div class=\"legend\">'+series.map((s,j)=>'<b style=\"color:'+colors[j]+'\">━━</b> '+esc(TN(s.name))).join('　')+'</div>'+svg+'<div class=\"legend\" id=\"trend-readout\" aria-live=\"polite\">'+esc(caption(n-1))+'</div><div class=\"legend\">'+L('每个点只用到当时为止的比赛计算，不含之后的结果。展示的实力分统一按本赛季场均积分缩放。','Each point uses only matches played by that date. Displayed ratings share the current season’s points-per-game scale.')+'</div></div>';\n}\nfunction teamScheduleHTML(r,id){\n  const t=r.teams.find(t=>t.id===id), title='<div class=\"card\"><h3>'+L('剩余赛程 · 只算联赛','Remaining fixtures · league only')+'</h3>';\n  if(!t||r.matches<40)return title+'<div class=\"empty\">'+(r.matches<40?sosSmall():L('暂无数据','No data yet'))+'</div></div>';\n  const rank=sosOrder(r.teams,'left').findIndex(t=>t.id===id)+1,names=new Map(r.teams.map(t=>[t.id,t.name]));\n  const summary=L('剩余 '+t.left+' 场','Remaining fixtures: '+t.left)+(t.left?L('，难度 '+sosNumber(t.sosLeft)+' 分/场，联赛第 '+rank+' 难',' · '+sosNumber(t.sosLeft)+' pts/game · #'+rank+' hardest in league'):'');\n  const rows=r.sosFixtures.filter(f=>f[1]===id||f[2]===id).map(([,h,a,date,w,d,l,hd,ad])=>{\n    const home=h===id,opp=home?a:h,prob=(home?[w,d,l]:[l,d,w]).map(p=>Math.round(100*p)).join(' / ');\n    return '<tr><td>'+new Date(Date.parse(date)+8*3600000).toISOString().slice(0,10)+'</td><td>'+(home?L('主','H'):L('客','A'))+'</td><td>'+esc(TN(names.get(opp)||r.abbr[opp]||opp))+'</td><td>'+sosChip(home?hd:ad,sosNumber(home?hd:ad))+'</td><td>'+prob+'</td></tr>';\n  }).join('');\n  return title+'<div class=\"legend\">'+summary+'</div>'+(rows?'<div class=\"scroll\"><table><tr>'+[L('日期（北京时间）','Date (UTC+8)'),L('主/客','H/A'),L('对手','Opponent'),L('难度','Difficulty'),L('胜 / 平 / 负 (%)','Win / draw / loss (%)')].map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows+'</table></div>':'')+'</div>';\n}\n\nasync function powerHTML(k,q){\n  const [r,G,audit]=await Promise.all([api('/api/teamrating?league='+k,300e3),api('/api/teamluck?league='+k,300e3).catch(()=>null),api('/api/predictionaudit?league='+k,300e3).catch(()=>null)]);\n  const accuracy=predictionAccuracyHTML(audit);\n  const auditId=q&&q.get('audit');\n  const recordedTeams=new Set();\n  for(const m of audit?.matches||[]){recordedTeams.add(m[2]);recordedTeams.add(m[3])}\n  const auditTeam=recordedTeams.has(auditId)?r.teams.find(t=>t.id===auditId):null;\n  const sel=q&&q.get('t'),gt=G&&sel?G.teams.find(x=>x.id===sel):null;GAPNOW=G&&G.teams.length&&G.n>=20?{D:G,t:gt}:null;\n  if(!r.teams.length)return accuracy+sosHTML(r,k,q)+'<div class=\"card\"><div class=\"empty\">'+L('还没有已完赛的比赛','No finished matches yet')+'</div></div>';\n  const sg=x=>(x>0?'+':'')+x.toFixed(1);\n  const dc=x=>x>=2?'color:#16a34a':x<=-2?'color:#dc2626':'';\n  const ix=x=>'<span style=\"color:'+(x>=115?'#16a34a':x<=85?'#dc2626':'inherit')+'\">'+x+'</span>';\n  const powerURL='#/l/'+k+'/power';\n  let h=accuracy+(gt?gapTeamHTML(G,gt,k,q):'')+'<div class=\"card\"><h3>'+L('球队实力','Team strength')+' <span>'+(r.source==='blend'?L('按进球和 xG 各半估算','from goals and xG, half each'):L('按进球和失球估算','from goals scored and conceded'))+(r.prior?L('，参考上赛季',', with last season'):'')+'</span></h3><div class=\"scroll\"><table><tr><th>#</th><th class=\"l\">'+T('球队')+'</th><th>'+L('实力','Rating')+'</th><th>'+L('进攻','Att')+'</th><th>'+L('防守','Def')+'</th><th>'+T('分')+'</th><th>'+L('应得','xPts')+'</th><th>'+L('差值','+/-')+'</th><th>'+L('预测','Proj.')+'</th><th>'+L('预测对账','Prediction audit')+'</th></tr>'+\n    r.teams.map(t=>'<tr><td class=\"rk\">'+t.rank+'</td><td class=\"tn\"><a href=\"#/t/'+t.id+'?league='+k+'&tab=power\">'+logo(t.id)+'<span>'+esc(TN(t.name||''))+'</span></a></td><td><b>'+t.ppg.toFixed(2)+'</b></td><td>'+ix(t.att)+'</td><td>'+ix(t.def)+'</td><td>'+t.pts+'</td><td>'+t.xpts.toFixed(1)+'</td><td style=\"'+dc(t.diff)+'\">'+(G?'<a style=\"text-decoration:underline dotted\" href=\"'+esc(powerLink('#/l/'+k+'/power',q,'t',t.id))+'\">'+sg(t.diff)+'</a>':sg(t.diff))+'</td><td><b>'+Math.round(t.proj)+'</b></td><td>'+\n      (recordedTeams.has(t.id)?'<a style=\"text-decoration:underline dotted\" href=\"'+esc(powerLink(powerURL,q,'audit',t===auditTeam?null:t.id))+'\" aria-label=\"'+esc((t===auditTeam?L('收起','Close'):L('展开','Open'))+' '+TN(t.name||''))+'\" aria-expanded=\"'+(t===auditTeam)+'\"'+(t===auditTeam?' aria-controls=\"prediction-audit\"':'')+'>'+\n        (t===auditTeam?L('收起','Close'):L('展开','Open'))+'</a>':'—')+'</td></tr>'+\n      (audit&&t===auditTeam?'<tr><td colspan=\"10\" id=\"prediction-audit\">'+predictionTeamHTML(audit.matches,t.id)+'</td></tr>':'')).join('')+'</table></div>';\n  h+='<div class=\"legend\">'+L('「实力」是和一支联赛平均水平的球队交手时，预计每场能拿的分数（主客场各一半）。「进攻」「防守」以 100 为联赛平均，越高越好，已考虑对手强弱。「应得」是按实力算出的本赛季应得积分，「差值」为正表示比实力多拿了分，点「差值」可以看具体是哪几场、靠什么多拿的。「预测」是现有积分加上剩余 '+r.left+' 场比赛按实力算出的预计得分。','“Rating” is expected points per game against a league-average side (half home, half away). “Att” and “Def” are indexed to 100 = league average, higher is better, adjusted for opponents. “xPts” is the points the ratings say a team should have; a positive “+/-” means more points than the ratings expect; tap it to see which matches and what produced them. “Proj.” is current points plus the expected points from the remaining '+r.left+' fixtures.')+'</div>'+(r.totals?'<div class=\"legend\">'+L('积分总量校验：全联赛预测总分 '+r.totals.proj+'，赛季最多可分配 '+r.totals.max+' 分（每场胜者 3 分，平局双方共 2 分）。实力已按本赛季实际平局率校准，全联赛平均每队每场 '+r.perGame.toFixed(2)+' 分。','Points check: projected league total '+r.totals.proj+' of at most '+r.totals.max+' available (3 per decisive game, 2 per draw). Ratings are calibrated to this season\\'s draw rate: '+r.perGame.toFixed(2)+' points per team per game on average.')+'</div>':'')+'</div>';\n  h+=sosHTML(r,k,q);\n  if(r.fix&&r.fix.length)h+=simHTML(r,k);\n  if(GAPNOW)h+=gapLeagueHTML(G,k,q);\n  const b=r.backtest;\n  if(b){const pc=x=>Math.round(x*100)+'%';\n    h+='<div class=\"card\"><h3>'+L('准不准？','How accurate is it?')+'</h3><div style=\"padding:4px 12px 12px;line-height:1.7\">'+\n    L('用每一轮之前的比赛算实力，再预测这一轮，一共检验了 '+b.n+' 场：','Ratings built only from earlier matches were used to predict each round, '+b.n+' matches in total:')+\n    '<br>· '+L('按实力预测，猜中胜平负 ','Strength model picked the right result in ')+'<b>'+pc(b.model.hit)+'</b>'+\n    '<br>· '+L('按积分榜高的球队赢来猜：','Picking the team higher in the table: ')+pc(b.table.hit)+\n    '<br>· '+L('只按主场胜率来猜：','Using home/draw/away base rates: ')+pc(b.base.hit)+\n    '<br><span class=\"muted\">'+L('足球本身随机性很大，五成左右的命中率已属正常。概率误差（对数损失）：实力 '+b.model.ll.toFixed(3)+'，积分榜 '+b.table.ll.toFixed(3)+'，主场胜率 '+b.base.ll.toFixed(3)+'，越低越好。','Football is noisy, so around 50% is normal. Log loss (lower is better): model '+b.model.ll.toFixed(3)+', table '+b.table.ll.toFixed(3)+', base rates '+b.base.ll.toFixed(3)+'.')+'</span>'+(r.bt2&&r.bt2.blend?'<br><span class=\"muted\">'+L('另试了把 xG（射门质量）和进球各算一半：对数损失 '+r.bt2.blend.ll.toFixed(3)+'，只用进球 '+r.bt2.goals.ll.toFixed(3)+'。现在用的是'+(r.source==='blend'?'进球 + xG':'只用进球')+'（更准的那个）。'+(r.prior?'两种都参考了上赛季的 '+r.prior+' 场比赛（权重 '+r.priorW+'）。':''),'Also tried goals and xG half each: log loss '+r.bt2.blend.ll.toFixed(3)+' vs goals only '+r.bt2.goals.ll.toFixed(3)+'. In use: '+(r.source==='blend'?'goals + xG':'goals only')+' (the more accurate one).'+(r.prior?' Both also weigh last season\\'s '+r.prior+' matches (weight '+r.priorW+').':''))+'</span>':'')+'</div></div>';}\n  return h;\n}\nasync function standingsHTML(k){\n  const s=await api('/api/standings?league='+k,300e3);\n  if(!s.groups.length||!s.groups.some(g=>g.rows.length))return ('<div class=\"card\"><div class=\"empty\">'+T('暂无积分榜')+'</div></div>');\n  return s.groups.map(g=>{\n    const notes={};g.rows.forEach(r=>{if(r.note)notes[r.note]=r.color});\n    return '<div class=\"card\">'+(s.groups.length>1||CUP(k)?'<h3>'+esc(g.name==='League Phase'?L('联赛阶段','League Phase'):g.name)+'</h3>':'')+('<div class=\"scroll\"><table><tr><th>#</th><th class=\"l\">'+T('球队')+'</th><th>'+T('赛')+'</th><th>'+T('胜')+'</th><th>'+T('平')+'</th><th>'+T('负')+'</th><th>'+T('进/失')+'</th><th>'+T('净')+'</th><th>'+T('分')+'</th></tr>')+\n    g.rows.map(r=>'<tr><td class=\"rk\"><i style=\"background:'+(r.color||'transparent')+'\"></i>'+(r.rank??'')+'</td><td class=\"tn\"><a href=\"#/t/'+r.id+'?league='+k+'\">'+logo(r.id)+'<span>'+esc(TN(r.name))+'</span></a></td><td>'+r.gp+'</td><td>'+r.w+'</td><td>'+r.d+'</td><td>'+r.l+'</td><td>'+r.gf+':'+r.ga+'</td><td>'+(r.gd>0?'+':'')+r.gd+'</td><td><b>'+r.pts+'</b></td></tr>').join('')+\n    '</table></div>'+(Object.keys(notes).length?'<div class=\"legend\">'+Object.entries(notes).map(([n,c])=>'<span><i style=\"background:'+c+'\"></i>'+esc(noteZh(n))+'</span>').join('')+'</div>':'')+'</div>'}).join('');\n}\nfunction noteZh(n){const m={'Champions League':(T('欧冠')),'Champions League qualifying':(T('欧冠资格赛')),'Europa League':(T('欧联')),'Europa League qualifying':(T('欧联资格赛')),'Conference League':(T('欧协联')),'Conference League qualifying':(T('欧协联资格赛')),'Relegation':(T('降级')),'Relegation playoff':(T('保级附加赛')),'Promotion':(T('升级')),'Round of 16':(T('直接进16强')),'Knockout Round Playoffs':(T('淘汰赛附加赛'))};return m[n]||n}\nfunction weekStart(d){const x=new Date(d);x.setHours(0,0,0,0);const w=(x.getDay()+6)%7;return addDays(x,-w)}\nasync function vFixtures(k,tabs,q){\n  const ws=q.get('w')?parseYmd(q.get('w')):weekStart(new Date());\n  const we=addDays(ws,7);\n  const [r,tr]=await Promise.all([api('/api/matches?league='+k+'&from='+encodeURIComponent(ws.toISOString())+'&to='+encodeURIComponent(we.toISOString())),CUP(k)?null:api('/api/teamrating?league='+k,300e3).catch(()=>null)]);\n  const fp={};if(tr&&tr.fix)for(const f of tr.fix)fp[f[0]]=f;\n  const row=m=>{const f=!m.completed&&m.state==='pre'&&fp[String(m.id)];return matchRow(m)+(f?'<div class=\"mp\">'+probBar(f[3],f[4],Math.max(0,1-f[3]-f[4]))+'</div>':'')};\n  const pager='<div class=\"pager\"><button onclick=\"location.hash=\\'#/l/'+k+'/fixtures?w='+ymd(addDays(ws,-7))+('\\'\">‹ '+T('上周')+'</button><span>')+md(ws)+' – '+md(addDays(we,-1))+'</span><button onclick=\"location.hash=\\'#/l/'+k+'/fixtures?w='+ymd(we)+('\\'\">'+T('下周')+' ›</button></div>');\n  const days={};r.matches.forEach(m=>{const d=ymd(new Date(m.kickoff));(days[d]=days[d]||[]).push(m)});\n  const html=Object.keys(days).sort().map(d=>'<div class=\"card\"><h3>'+dayTitle(parseYmd(d))+(days[d][0]&&stageLabel(days[d][0])?'<span>'+stageLabel(days[d][0])+'</span>':'')+'</h3>'+days[d].map(row).join('')+'</div>').join('');\n  const any=Object.values(days).some(a=>a.some(m=>!m.completed&&m.state==='pre'&&fp[String(m.id)]));\n  app.innerHTML=tabs+pager+(html||('<div class=\"card\"><div class=\"empty\">'+T('这一周没有比赛')+'</div></div>'))+(any?'<div class=\"muted\" style=\"padding:0 4px 10px;font-size:12px\">'+L('比赛下方的色条是按球队实力估算的主胜 / 平 / 客胜概率。','The bar under each match shows home win / draw / away win chances from team strength.')+'</div>':'');\n}\nfunction buildTies(ms){\n  const by={};\n  for(const m of ms){const key=m.stage+'|'+[m.home_id,m.away_id].sort().join('-');(by[key]=by[key]||[]).push(m)}\n  const ties=Object.values(by).map(legs=>{\n    legs.sort((a,b)=>a.kickoff.localeCompare(b.kickoff));\n    const A={id:legs[0].home_id,name:legs[0].home_name},B={id:legs[0].away_id,name:legs[0].away_name};\n    let ga=0,gb=0,done=legs.every(l=>l.completed),so=null;\n    for(const l of legs){if(l.home_score==null)continue;const aHome=l.home_id===A.id;ga+=aHome?l.home_score:l.away_score;gb+=aHome?l.away_score:l.home_score;if(l.home_so!=null)so=aHome?[l.home_so,l.away_so]:[l.away_so,l.home_so]}\n    const need=legs[0].stage==='final'?1:2;let win=null;\n    if(done&&legs.length>=need){win=ga>gb?A.id:gb>ga?B.id:(so?(so[0]>so[1]?A.id:B.id):null)}\n    return{stage:legs[0].stage,A,B,ga,gb,so,win,legs,started:legs.some(l=>l.home_score!=null)};\n  });\n  return ties;\n}\nasync function vBracket(k,tabs,q){\n  const cur=seasonStart().getFullYear();const season=+(q.get('s')||cur);\n  const r=await api('/api/bracket?league='+k+'&season='+season,300e3);\n  const sel='<div class=\"tabs\">'+[cur,cur-1].map(s=>'<a class=\"'+(s===season?'on':'')+'\" href=\"#/l/'+k+'/bracket?s='+s+'\">'+s+'/'+String(s+1).slice(2)+(s===cur?(' '+T('本赛季')):'')+'</a>').join('')+'</div>';\n  const ties=buildTies(r.matches);\n  if(!ties.length){app.innerHTML=tabs+sel+'<div class=\"card\"><div class=\"empty\">'+(season===cur?(T('淘汰赛还没开始，联赛阶段结束后这里会生成对阵图。')+'<br>'+T('可以先看上赛季的对阵。')):(T('暂无数据')))+'</div></div>';return}\n  const stages=KO.filter(s=>ties.some(t=>t.stage===s));\n  const cols={};stages.forEach(s=>cols[s]=ties.filter(t=>t.stage===s));\n  for(let i=stages.length-2;i>=0;i--){const nxt=cols[stages[i+1]];const order=[];nxt.forEach(t=>order.push(t.A.id,t.B.id));\n    cols[stages[i]].sort((x,y)=>{const f=t=>{let a=order.indexOf(t.win||'');if(a<0)a=Math.min(...[order.indexOf(t.A.id),order.indexOf(t.B.id)].map(v=>v<0?999:v));return a};return f(x)-f(y)})}\n  const tieHTML=t=>{const row=(TM,g,s)=>'<div class=\"tr'+(t.win===TM.id?' win':'')+'\">'+logo(TM.id)+'<span><a href=\"#/t/'+TM.id+'?league='+k+'\">'+esc(TN(TM.name))+'</a></span><b>'+(t.started?g:'')+(t.so&&s!=null?' ('+s+')':'')+'</b></div>';\n    const legs=t.legs.map(l=>'<a href=\"#/m/'+l.id+'\">'+md(l.kickoff)+(l.home_score!=null?' '+esc(l.home_abbr)+' '+l.home_score+'-'+l.away_score+' '+esc(l.away_abbr):' '+hm(l.kickoff))+'</a>').join(' · ');\n    return '<div class=\"tie\">'+row(t.A,t.ga,t.so?t.so[0]:null)+row(t.B,t.gb,t.so?t.so[1]:null)+'<div class=\"legs\">'+legs+'</div></div>'};\n  app.innerHTML=tabs+sel+'<div class=\"card\"><div class=\"br\">'+stages.map(s=>'<div class=\"col\"><h4>'+STAGE[s]+'</h4><div class=\"ties\">'+cols[s].map(tieHTML).join('')+'</div></div>').join('')+('</div><div class=\"legend\">'+T('两回合比分为总比分，括号内为点球大战比分。点日期查看单场。')+'</div></div>');\n}\nasync function vMatch(id,q){\n  navOn('');setHead((T('比赛')),true);\n  app.innerHTML=('<div class=\"loading\">'+T('加载中')+'…</div>');\n  try{\n    const m=await api('/api/match/'+id,20e3);\n    setHead(m.home_abbr+' vs '+m.away_abbr,true);\n    const d=m.detail;const tab=q.get('tab')||(m.state==='pre'?'preview':'events');\n    const st=m.state==='pre'?dayTitle(new Date(m.kickoff))+' '+hm(m.kickoff):(m.completed?(T('完场')):esc(m.status));\n    const big=m.home_score!=null&&m.state!=='pre'?m.home_score+' - '+m.away_score:'vs';\n    const so=m.home_so!=null&&m.away_so!=null?('<div class=\"st\">'+T('点球大战')+' ')+m.home_so+' - '+m.away_so+'</div>':'';\n    let h='<div class=\"card mh\"><div class=\"lgname\"><a href=\"#/l/'+m.league+'/table\">'+(LZ[m.league]||'')+'</a>'+(stageLabel(m)?' · '+stageLabel(m):'')+(m.note&&!m.leg?' · '+esc(m.note):'')+'</div><div class=\"row\"><a class=\"tmb\" href=\"#/t/'+m.home_id+'?league='+m.league+'\">'+logo(m.home_id,1)+esc(TN(m.home_name))+'</a><div><div class=\"big\">'+big+'</div><div class=\"st\">'+st+'</div>'+so+'</div><a class=\"tmb\" href=\"#/t/'+m.away_id+'?league='+m.league+'\">'+logo(m.away_id,1)+esc(TN(m.away_name))+'</a></div>'+((d&&d.venue)||m.venue?'<div class=\"st\" style=\"margin-top:10px\">'+esc((d&&d.venue)||m.venue)+(m.state!=='pre'?' · '+dayTitle(new Date(m.kickoff))+' '+hm(m.kickoff):'')+'</div>':'')+'</div>';\n    const tabs=[['preview',L('赛前','Preview')],['events',(T('事件'))],...(m.completed&&m.xgt?[['xg',L('xG 走势','xG')]]:[]),...(m.completed?[['role',L('定位评估','Roles')]]:[]),['news',L('报道','Reports')],['lineup',(T('阵容'))],['stats',(T('技术统计'))],['players',(T('球员数据'))]];\n    h+='<div class=\"tabs\">'+tabs.map(([t,zh])=>'<a class=\"'+(t===tab?'on':'')+'\" href=\"#/m/'+id+'?tab='+t+'\">'+zh+'</a>').join('')+'</div>';\n    if(tab==='preview'){app.innerHTML=h+'<div class=\"loading\">'+T('加载中')+'…</div>';const pv=await api('/api/preview/'+id,300e3);app.innerHTML=h+previewHTML(m,pv);return}\n    if(tab==='news'||tab==='role'){const hash=location.hash;app.innerHTML=h+'<div class=\"loading\">'+T('加载中')+'…</div>';\n      const [N,R]=await Promise.all([api('/api/news/'+id,300e3).catch(()=>({items:[],err:1})),tab==='role'?api('/api/role/'+id,60e3):null]);\n      if(tab==='news'){if(location.hash!==hash)return;app.innerHTML=h+newsHTML(m,N);return}if(location.hash!==hash)return;app.innerHTML=h+roleHTML(m,R,q,N);if(q.get('p'))document.getElementById('role-p')?.scrollIntoView({block:'start'});return}\n    if(!d||!d.teams||!d.teams.home){h+='<div class=\"card\"><div class=\"empty\">'+(m.state==='pre'?(T('首发名单通常在开赛前约 1 小时公布')):(T('暂无详细数据，稍后再来看看')))+'</div></div>';app.innerHTML=h;return}\n    if(tab==='events')h+=motmHTML(m,d)+eventsHTML(m,d);\n    else if(tab==='xg')h+=xgHTML(m,m.xgt);\n    else if(tab==='lineup')h+=motmHTML(m,d)+lineupHTML(m,d)+(m.ratings?'<div class=\"legend\">'+RATE_NOTE()+'</div>':'');\n    else if(tab==='stats'){const hash=location.hash;const [A,B]=m.completed?await Promise.all([api('/api/tactics/'+m.home_id,300e3).catch(()=>null),api('/api/tactics/'+m.away_id,300e3).catch(()=>null)]):[null,null];if(location.hash!==hash)return;h+=tacMatchHTML(m,A,B)+statsHTML(d)}\n    else h+=pstatsHTML(m,d);\n    app.innerHTML=h;\n  }catch(e){err(e)}\n}\nconst ROLE_V={\n  pulled:['warn','被拉离禁区','Pulled out of the box'],\n  deepok:['info','回撤更多，但禁区内拿球没少','Dropped deeper, box touches held up'],\n  teamstarved:['warn','全队很少进禁区，没球可接','Team rarely reached the box'],\n  notfound:['warn','球队进了禁区，但很少找他','Team reached the box but not him'],\n  chances:['good','机会明显多于平时','More chances than usual'],\n  wasteful:['bad','机会够，没把握住','Got the chances, didn\\'t finish'],\n  clinical:['good','把握超出预期','Finished above expectation'],\n  quiet:['info','整场参与少','Quiet game'],\n  normal:['mute','和平时差不多','About his usual'],\n  few:['mute','样本太少','Too few games to compare']};\nconst rchip=k=>{const v=ROLE_V[k];return v?'<span class=\"rlc '+v[0]+'\">'+L(v[1],v[2])+'</span>':''};\nconst f1=v=>v==null?'–':(+v).toFixed(1),f2=v=>v==null?'–':(+v).toFixed(2),pc=v=>v==null?'–':Math.round(v*100)+'%';\nfunction roleWhy(p,team){\n  const c=p.c,b=p.b,per=c.mins<88?L('（按 90 分钟折算）',' (per 90)'):'';const avg=(k,f)=>b[k]&&b[k].m!=null?f(b[k].m):'–';\n  const s=[];\n  for(const k of p.v){\n    if(k==='pulled')s.push(L('禁区外触球 '+f1(c.out*90/c.mins)+' 次'+per+'，平时 '+avg('out',f1)+'；禁区内触球 '+f1(c.tib*90/c.mins)+' 次，平时 '+avg('tib',f1)+(c.tibS!=null&&b.tibS&&b.tibS.m!=null?'；占全队禁区触球 '+pc(c.tibS)+'，平时 '+pc(b.tibS.m):'')+'。他被安排得离球门更远，禁区里的球也跟着少了。','Touches outside the box '+f1(c.out*90/c.mins)+per+' vs usual '+avg('out',f1)+'; in the box '+f1(c.tib*90/c.mins)+' vs '+avg('tib',f1)+'. He played further from goal and got less in the box.'));\n    else if(k==='deepok')s.push(L('禁区外触球 '+f1(c.out*90/c.mins)+' 次'+per+'，平时 '+avg('out',f1)+'，确实回撤更多；但禁区内触球 '+f1(c.tib*90/c.mins)+' 次，平时 '+avg('tib',f1)+'，没有因此少拿球。','Outside-box touches '+f1(c.out*90/c.mins)+per+' vs usual '+avg('out',f1)+', but box touches '+f1(c.tib*90/c.mins)+' vs '+avg('tib',f1)+' held up.'));\n    else if(k==='teamstarved'){const t=team&&team.ttib;s.push(L('全队禁区内触球 '+(team?team.cur.ttib:'–')+' 次，平时 '+(t?f1(t.m):'–')+'；他禁区内触球 '+f1(c.tib*90/c.mins)+' 次'+per+'，平时 '+avg('tib',f1)+'。问题更多在球队没把球送进去。','Team box touches '+(team?team.cur.ttib:'–')+' vs usual '+(t?f1(t.m):'–')+'; his '+f1(c.tib*90/c.mins)+' vs '+avg('tib',f1)+'. The supply dried up.'))}\n    else if(k==='notfound')s.push(L('全队进禁区次数正常，但他禁区内触球 '+f1(c.tib*90/c.mins)+' 次'+per+'，平时 '+avg('tib',f1)+(c.tibS!=null&&b.tibS&&b.tibS.m!=null?'，占全队 '+pc(c.tibS)+'（平时 '+pc(b.tibS.m)+'）':'')+'。','Team reached the box as usual, but his box touches were '+f1(c.tib*90/c.mins)+' vs '+avg('tib',f1)+'.'));\n    else if(k==='chances')s.push(L('xG '+f2(c.xg)+'，平时每 90 分钟 '+avg('xg',f2)+(c.xgS!=null&&b.xgS&&b.xgS.m!=null?'；占全队 xG '+pc(c.xgS)+'，平时 '+pc(b.xgS.m):'')+'。球队给他的机会比平时多。','xG '+f2(c.xg)+' vs usual '+avg('xg',f2)+' per 90. He was well served.'));\n    else if(k==='wasteful')s.push(L('xG '+f2(c.xg)+'，进 '+c.g+' 球'+(c.bcm?'，错失绝佳机会 '+c.bcm+' 次':'')+'。单场波动很大，但这场的机会本来够进 '+Math.round(c.xg)+' 球左右。','xG '+f2(c.xg)+', scored '+c.g+(c.bcm?', '+c.bcm+' big chances missed':'')+'.'));\n    else if(k==='clinical')s.push(L('xG 只有 '+f2(c.xg)+'，却进了 '+c.g+' 球。','Scored '+c.g+' from '+f2(c.xg)+' xG.'));\n    else if(k==='quiet')s.push(L('总触球 '+f1(c.tch*90/c.mins)+' 次'+per+'，平时 '+avg('tch',f1)+'；xG '+f2(c.xg)+'，平时 '+avg('xg',f2)+'。','Touches '+f1(c.tch*90/c.mins)+' vs '+avg('tch',f1)+'; xG '+f2(c.xg)+' vs '+avg('xg',f2)+'.'));\n    else if(k==='few')s.push(L('他本赛季有详细数据（触球位置）的比赛只有 '+p.n+' 场，少于 5 场，不和\"平时\"比较。','Only '+p.n+' games with detailed data this season (need 5).'));\n    else if(k==='normal')s.push(L('各项都在他本赛季的正常范围内（和平均相差不到 1 个标准差）。','Everything within his normal range (under 1 sd from his average).'));\n  }\n  return s;\n}\nfunction shotRes(f){return f&1?L('进球','Goal'):f&32?L('射正被扑','Saved'):f&64?L('被封堵','Blocked'):f&128?L('中框','Woodwork'):L('射偏','Off target')}\nfunction roleDetail(m,R,p,N){\n  const c=p.c,b=p.b,team=R.team[p.team],nine=c.mins<88;\n  const row=(lab,cur,k,fmt,per)=>{const s=b[k];const v=cur==null?'–':fmt(per&&nine?cur*90/c.mins:cur);return '<tr><td class=\"l\">'+lab+'</td><td><b>'+v+'</b></td><td>'+(s&&s.m!=null?fmt(s.m):'–')+'</td><td>'+(s&&s.pct!=null?zbar(s):'–')+'</td></tr>'};\n  let h='<div class=\"card\" id=\"role-p\"><h3><span><a href=\"#/p/'+p.pid+'\">'+esc(p.name)+'</a> <span class=\"muted\">'+esc(p.pos||'')+' · '+c.mins+L(' 分钟',' min')+'</span></span><span>'+p.v.map(rchip).join('')+'</span></h3>';\n  h+='<div class=\"rlwhy\">'+roleWhy(p,team).map(x=>'<p>'+esc(x)+'</p>').join('')+'</div>';\n  h+='<div class=\"scroll\"><table class=\"rlt\"><tr><td class=\"l\">'+L('指标','Stat')+(nine?L('（按 90 分钟）',' (per 90)'):'')+'</td><td>'+L('本场','This game')+'</td><td>'+L('赛季平均','Season avg')+'</td><td>'+L('在他各场中的位置','Among his games')+'</td></tr>'+\n    row(L('总触球','Touches'),c.tch,'tch',f1,1)+row(L('禁区外触球','Touches outside box'),c.out,'out',f1,1)+row(L('禁区内触球','Touches in box'),c.tib,'tib',f1,1)+\n    row(L('占全队禁区触球','Share of team box touches'),c.tibS,'tibS',pc,0)+row(L('射门','Shots'),c.sh,'sh',f1,1)+row('xG',c.xg,'xg',f2,1)+row(L('占全队 xG','Share of team xG'),c.xgS,'xgS',pc,0)+\n    '<tr><td class=\"l\">'+L('错失绝佳机会','Big chances missed')+'</td><td><b>'+(c.bcm??'–')+'</b></td><td></td><td></td></tr></table></div>';\n  if(team){const t=team,tr=(lab,k,fmt)=>'<tr><td class=\"l\">'+lab+'</td><td><b>'+(t.cur[k]==null?'–':fmt(t.cur[k]))+'</b></td><td>'+(t[k]&&t[k].m!=null?fmt(t[k].m):'–')+'</td><td>'+(t[k]&&t[k].pct!=null?zbar(t[k]):'–')+'</td></tr>';\n    h+='<h3 style=\"border-top:1px solid var(--line)\">'+L('全队供球','Team supply')+'</h3><div class=\"scroll\"><table class=\"rlt\">'+tr(L('全队禁区内触球','Team touches in box'),'ttib',f1)+tr(L('全队进入禁区','Team entries into box'),'tpae',f1)+tr(L('全队 xG','Team xG'),'txg',f2)+'</table></div>'}\n  if(p.shots.length)h+='<h3 style=\"border-top:1px solid var(--line)\">'+L('他的每脚射门','His shots')+'<span class=\"muted\">'+L('xG 为本站模型按位置估算','xG: our location model')+'</span></h3><div class=\"rlshots\">'+p.shots.map(s=>'<div><span>'+s[0]+'\\'</span><b>'+(+s[1]).toFixed(2)+'</b><span>'+shotRes(s[2])+(s[2]&2?' · '+L('头球','header'):'')+(s[2]&4?' · '+L('点球','pen'):'')+'</span></div>').join('')+'</div>';\n  if(p.half){const H=p.half,hm=p.hmins||[null,null],hr=(lab,k,fmt)=>'<tr><td class=\"l\">'+lab+'</td><td>'+fmt(H[0][k])+'</td><td>'+fmt(H[1][k])+'</td></tr>',id=v=>v;\n    h+='<h3 style=\"border-top:1px solid var(--line)\">'+L('上下半场','By half')+'</h3><div class=\"scroll\"><table class=\"rlt\"><tr><td class=\"l\"></td><td>'+L('上半场','1st half')+'</td><td>'+L('下半场','2nd half')+'</td></tr>'+\n      '<tr><td class=\"l\">'+L('在场分钟','Minutes on')+'</td><td>'+(hm[0]??'–')+'</td><td>'+(hm[1]??'–')+'</td></tr>'+hr(L('射门','Shots'),'sh',id)+hr(L('射正','On target'),'sot',id)+hr(L('进球','Goals'),'g',id)+hr('xG','xg',f2)+hr(L('犯规','Fouls'),'fc',id)+hr(L('被犯规','Fouled'),'fw',id)+hr(L('越位','Offside'),'off',id)+'</table></div>'+\n      '<div class=\"legend\">'+L('触球、禁区触球、传球等只有全场总数，无法按半场拆分；跑动距离和冲刺次数 ESPN 没有提供，体力消耗无法直接衡量。半场伤停补时算在该半场。','Touches and passes only come as match totals; distance and sprints are not available. Stoppage time counts in its half.')+'</div>'}\n  else h+='<div class=\"legend\">'+L('这场还没有逐分钟事件，暂时不能按上下半场拆分。','No minute-by-minute events yet for the half split.')+'</div>';\n  const rel=(N&&N.items||[]).filter(a=>(a.ath||[]).includes(p.name));\n  if(rel.length)h+='<h3 style=\"border-top:1px solid var(--line)\">'+L('提到他的报道','Reports mentioning him')+'</h3>'+rel.map(newsItem).join('');\n  return h+'</div>';\n}\nfunction zbar(s){const p=Math.max(0,Math.min(100,s.pct));const col=s.z>=1?'var(--acc)':s.z<=-1?'var(--lose)':'var(--sub)';return '<span class=\"zb\" title=\"z '+s.z+'\"><i style=\"left:'+p+'%;background:'+col+'\"></i></span><small>'+(s.z>=1?L('偏高','high'):s.z<=-1?L('偏低','low'):L('正常','normal'))+'</small>'}\nfunction roleHTML(m,R,q,N){\n  if(!R.ready)return '<div class=\"card\"><div class=\"empty\">'+(R.why==='notdone'?L('比赛结束后才能评估','Available after full time'):L('这场的球员详细数据（触球位置、xG）还在补，通常 1 到 2 小时内补齐，稍后再来看看。','Detailed player data for this match is still being filled, usually within 1-2 hours.'))+'</div></div>';\n  const pid=q.get('p');const focus=R.players.find(p=>p.pid===pid);\n  const side=focus?(focus.team===m.home_id?'h':'a'):(q.get('side')==='a'?'a':'h');const tid=side==='h'?m.home_id:m.away_id;\n  let h='';\n  if(focus)h+=roleDetail(m,R,focus,N);\n  h+='<div class=\"card\"><div class=\"cmp-h rlsw\"><a class=\"'+(side==='h'?'on':'')+'\" href=\"#/m/'+m.id+'?tab=role&side=h\">'+logo(m.home_id)+' '+esc(TN(m.home_name))+'</a><a class=\"'+(side==='a'?'on':'')+'\" href=\"#/m/'+m.id+'?tab=role&side=a\">'+logo(m.away_id)+' '+esc(TN(m.away_name))+'</a></div>';\n  const list=R.players.filter(p=>p.team===tid);\n  h+=list.length?list.map(p=>'<a class=\"rlrow'+(p.pid===pid?' on':'')+'\" href=\"#/m/'+m.id+'?tab=role&p='+p.pid+'\"><span class=\"nm\">'+esc(p.name)+' <span class=\"muted\">'+esc(p.pos||'')+' · '+p.c.mins+'\\'</span></span><span class=\"ch\">'+p.v.map(rchip).join('')+'</span></a>').join(''):'<div class=\"empty\">'+L('没有可评估的球员','No players to assess')+'</div>';\n  h+='<div class=\"legend\">'+L('和这名球员本赛季其他比赛（所有赛事、出场至少 30 分钟）比较。计数按每 90 分钟折算；\"占全队\"类只用他踢满 60 分钟以上的比赛。和平均相差超过 1 个标准差才算\"偏高 / 偏低\"。门将和出场不足 20 分钟的球员不评估。','Compared with his other games this season (all competitions, 30+ min). Counts per 90; shares only from 60+ min games. High/low = over 1 sd from his average. Goalkeepers and players under 20 min are skipped.')+'</div></div>';\n  return h;\n}\nconst NEWS_TY={Recap:['战报','Recap'],Preview:['前瞻','Preview'],Media:['视频','Video'],HeadlineNews:['快讯','News'],Story:['文章','Story']};\nfunction newsItem(a){const t=NEWS_TY[a.ty];const when=new Date(a.at);return '<div class=\"nwi\">'+(a.u?'<a href=\"'+esc(a.u)+'\" target=\"_blank\" rel=\"noopener noreferrer\">':'<div>')+'<b>'+esc(a.h)+'</b>'+(a.u?'</a>':'</div>')+(a.d?'<p>'+esc(a.d)+'</p>':'')+'<div class=\"muted\">'+(t?L(t[0],t[1])+' · ':'')+md(a.at)+' '+hm(a.at)+'</div></div>'}\nfunction newsHTML(m,N){\n  const k=Date.parse(m.kickoff),items=N.items||[];\n  if(N.late)return '<div class=\"card\"><div class=\"empty\">'+L('ESPN 的新闻只保留约一周，本站从这个功能上线后才开始存档，这场比赛的报道没有存下来。','ESPN feeds only reach back about a week; reports for this match were not archived.')+'</div></div>';\n  if(N.early)return '<div class=\"card\"><div class=\"empty\">'+L('离比赛还早，赛前一周内再来看看。','Too early; check back in the week before the match.')+'</div></div>';\n  const pre=items.filter(a=>Date.parse(a.at)<k).reverse(),post=items.filter(a=>Date.parse(a.at)>=k).reverse();\n  const sec=(title,list,empty)=>'<div class=\"card\"><h3>'+title+'</h3>'+(list.length?list.map(newsItem).join(''):'<div class=\"empty\">'+empty+'</div>')+'</div>';\n  return (m.state!=='pre'?sec(L('赛后报道和采访','After the match'),post,N.err?L('暂时取不到新闻，稍后再试','News unavailable, try later'):L('还没有找到赛后报道','No reports yet')):'')+sec(L('赛前报道和采访','Before the match'),pre,N.err?L('暂时取不到新闻，稍后再试','News unavailable, try later'):L('没有找到两队的赛前报道','No previews found'))+\n    '<div class=\"muted\" style=\"padding:0 4px 12px\">'+L('来源 ESPN，英文原文；只显示标题和摘要，点标题看全文。只收录同时标注两队或标注这场比赛的文章。','From ESPN, in English; headline and summary only, tap for the full article. Only articles tagged with both teams or this match.')+'</div>';\n}\n\nconst TAC_M=[\n  ['ppda',L('逼抢强度 PPDA','Pressing (PPDA)'),1,L('对手在本方 60% 区域里每传几脚球，我们才做一次防守动作。越低逼抢越凶。','Opponent passes per defensive action in their part of the pitch. Lower = harder press.')],\n  ['pwa',L('前场抢回球权','Possession won high'),1,L('在对方三分之一区域抢回球权的次数。高说明高位逼抢有效。','Times possession was won in the final third.')],\n  ['poss',L('控球率 %','Possession %'),0,L('来自比赛技术统计。','From the match stats.')],\n  ['pae',L('进入禁区','Box entries'),1,L('把球带进或传进对方禁区的次数。','Passes or carries into the opponent box.')],\n  ['tib',L('禁区内触球','Touches in box'),1,L('全队在对方禁区内的触球。','Team touches in the opponent box.')],\n  ['sib',L('禁区内射门','Shots in box'),1,L('在禁区内起脚的射门。','Shots taken inside the box.')],\n  ['xg','xG',2,L('ESPN 的全队预期进球。','Team expected goals (ESPN).')],\n  ['xga',L('被对手 xG','xG against'),2,L('对手的预期进球。','Opponent expected goals.')]];\nconst tfmt=(k,v)=>v==null?'–':TAC_M.find(x=>x[0]===k)[2]===2?(+v).toFixed(2):Number.isInteger(+v)?String(+v):(+v).toFixed(1);\nfunction tacMean(a){const v=a.filter(x=>x!=null&&Number.isFinite(x));if(!v.length)return null;const n=v.length,m=v.reduce((s,x)=>s+x,0)/n;const sd=n>1?Math.sqrt(v.reduce((s,x)=>s+(x-m)*(x-m),0)/(n-1)):null;return {n,m,sd}}\n// before/after split: difference of means with a 2-standard-error band (Welch); needs 4+ games each side\nfunction tacSplit(games,k,sid){const i=games.findIndex(g=>g.id===sid);if(i<1)return null;const A=tacMean(games.slice(0,i).map(g=>g[k])),B=tacMean(games.slice(i).map(g=>g[k]));if(!A||!B)return {A,B,ok:false};\n  const ok=A.n>=4&&B.n>=4&&A.sd!=null&&B.sd!=null;const se=ok?Math.sqrt(A.sd*A.sd/A.n+B.sd*B.sd/B.n):null;return {A,B,ok,d:B.m-A.m,se,sig:ok&&se>0&&Math.abs(B.m-A.m)>2*se}}\nfunction tacChart(games,k,avg,sid){\n  const v=games.map(g=>g[k]);const pts=v.map((y,i)=>[i,y]).filter(p=>p[1]!=null);\n  if(pts.length<2)return '<div class=\"empty\">'+L('这项数据还在补，稍后再来看看','Still being filled in; check back later')+'</div>';\n  const ys=pts.map(p=>p[1]).concat(avg&&avg[k]!=null?[avg[k]]:[]);let lo=Math.min(...ys),hi=Math.max(...ys);if(hi-lo<1e-9){hi+=1;lo-=1}const pad=(hi-lo)*0.08;lo-=pad;hi+=pad;\n  const W=340,H=170,x=i=>30+(W-40)*i/Math.max(1,games.length-1),y=t=>H-22-(H-36)*(t-lo)/(hi-lo);\n  let s='<svg viewBox=\"0 0 '+W+' '+H+'\" style=\"width:100%;height:190px;color:var(--sub)\" role=\"img\"><g font-size=\"10\" fill=\"currentColor\">';\n  for(const t of [lo+pad,(lo+hi)/2,hi-pad])s+='<text x=\"26\" y=\"'+(y(t)+3).toFixed(1)+'\" text-anchor=\"end\">'+(+t).toFixed(k==='xg'||k==='xga'?1:0)+'</text>';\n  s+='</g><path d=\"M30 '+(H-22)+' H'+(W-10)+'\" stroke=\"currentColor\" opacity=\".35\" fill=\"none\"/>';\n  if(avg&&avg[k]!=null)s+='<path d=\"M30 '+y(avg[k]).toFixed(1)+' H'+(W-10)+'\" stroke=\"currentColor\" stroke-dasharray=\"4 3\" fill=\"none\" opacity=\".7\"/>';\n  const si=sid?games.findIndex(g=>g.id===sid):-1;if(si>0)s+='<path d=\"M'+((x(si-1)+x(si))/2).toFixed(1)+' 8 V'+(H-22)+'\" stroke=\"var(--lose)\" stroke-width=\"1.5\" fill=\"none\"/>';\n  // rolling mean of the last 5 games with data\n  const roll=[];games.forEach((g,i)=>{const w=games.slice(0,i+1).map(z=>z[k]).filter(z=>z!=null).slice(-5);if(g[k]!=null&&w.length>=3)roll.push([i,w.reduce((a,b)=>a+b,0)/w.length])});\n  if(roll.length>1)s+='<polyline fill=\"none\" stroke=\"var(--acc)\" stroke-width=\"2.2\" points=\"'+roll.map(([i,t])=>x(i).toFixed(1)+','+y(t).toFixed(1)).join(' ')+'\"/>';\n  for(const [i,t] of pts){const g=games[i],cup=CUP(g.lg);s+='<circle cx=\"'+x(i).toFixed(1)+'\" cy=\"'+y(t).toFixed(1)+'\" r=\"3.2\" fill=\"'+(cup?'var(--card)':'var(--acc)')+'\" stroke=\"var(--acc)\" stroke-width=\"1.4\" opacity=\".75\"><title>'+esc(md(g.k)+' '+(g.ha==='H'?'vs ':'@ ')+TN(g.opp)+' '+g.gf+'-'+g.ga+': '+tfmt(k,t))+'</title></circle>'}\n  return s+'</svg>';\n}\nfunction tacticsHTML(D,id,q){\n  const k=TAC_M.some(x=>x[0]===q.get('m'))?q.get('m'):'ppda';const M=TAC_M.find(x=>x[0]===k);const sid=q.get('s')||'';const lg=q.get('league')||'';\n  const G=D.games,link=(o)=>{const p=new URLSearchParams({league:lg,tab:'tactics',m:k});if(sid)p.set('s',sid);for(const[a,b] of Object.entries(o)){if(b==null)p.delete(a);else p.set(a,b)}return '#/t/'+id+'?'+p.toString()};\n  let h='<div class=\"card\"><h3>'+L('战术走势','Tactics over the season')+'<span>'+L('所有赛事','all comps')+'</span></h3><div class=\"quick\" style=\"padding-top:10px\">'+TAC_M.map(([kk,nm])=>'<a class=\"pill'+(kk===k?' on':'')+'\" style=\"margin:2px;'+(kk===k?'background:var(--acc);color:#fff':'')+'\" href=\"'+link({m:kk})+'\">'+nm+'</a>').join('')+'</div>';\n  h+=tacChart(G,k,D.avg,sid);\n  const all=tacMean(G.map(g=>g[k]));\n  h+='<div class=\"legend\"><span><i style=\"background:var(--acc)\"></i>'+L('近 5 场平均','5-game average')+'</span><span>'+L('实心＝联赛，空心＝欧战','filled = league, hollow = Europe')+'</span>'+(D.avg&&D.avg[k]!=null?'<span>'+L('虚线＝联赛平均 ','dashed = league avg ')+tfmt(k,D.avg[k])+'</span>':'')+(all?'<span>'+L('本队赛季平均 ','season avg ')+tfmt(k,all.m)+'（'+all.n+L(' 场',' games')+'）</span>':'')+'</div><div class=\"legend\">'+M[3]+'</div></div>';\n  // before / after\n  const sp=sid?tacSplit(G,k,sid):null;const sg=G.find(g=>g.id===sid);\n  h+='<div class=\"card\"><h3>'+L('前后对比','Before / after')+'</h3>';\n  if(!sp)h+='<div class=\"empty\">'+L('在下面的比赛列表里点「从这场起」，比较那场之前和之后的数据，比如换教练、换阵型的时间点。','Tap \"from here\" in the list below to compare before and after a match, e.g. a coaching or formation change.')+'</div>';\n  else{const f=v=>tfmt(k,v);h+='<div class=\"rlwhy\"><p>'+L('从 '+md(sg.k)+' 对 '+esc(TN(sg.opp))+' 起：','From '+md(sg.k)+' vs '+esc(TN(sg.opp))+':')+'</p><p>'+L('之前 ','Before ')+(sp.A?f(sp.A.m)+'（'+sp.A.n+L(' 场',' games')+'）':'–')+' → '+L('之后 ','after ')+(sp.B?f(sp.B.m)+'（'+sp.B.n+L(' 场',' games')+'）':'–')+'</p><p><b>'+(!sp.ok?L('至少各需要 4 场才能判断差异是否超出正常波动。','Need at least 4 games on each side to judge.'):sp.sig?L('差异 '+(sp.d>0?'+':'')+f(sp.d)+'，超过正常波动（±'+f(2*sp.se)+'），算得上真实变化。','Change '+(sp.d>0?'+':'')+f(sp.d)+' exceeds normal noise (±'+f(2*sp.se)+').'):L('差异 '+(sp.d>0?'+':'')+f(sp.d)+'，在正常波动（±'+f(2*sp.se)+'）之内，还不能说风格变了。','Change '+(sp.d>0?'+':'')+f(sp.d)+' is within normal noise (±'+f(2*sp.se)+').'))+'</b></p><p class=\"muted\">'+L('对手强弱、主客场、比分领先或落后都会影响这些数字，所以只把明显超出波动的变化当作风格改变。','Opponents, venue and game state also move these numbers; only changes beyond the noise band count.')+'</p></div><div class=\"quick\"><a class=\"pill\" href=\"'+link({s:null})+'\">'+L('取消对比','Clear')+'</a></div>'}\n  h+='</div>';\n  // match list\n  const cols=TAC_M.map(x=>x[0]);\n  h+='<div class=\"card\"><h3>'+L('逐场数据','Match by match')+'</h3><div class=\"scroll\"><table><tr><th class=\"l\">'+L('日期','Date')+'</th><th class=\"l\">'+L('对手','Opp')+'</th><th>'+L('比分','Score')+'</th>'+TAC_M.map(x=>'<th'+(x[0]===k?' style=\"color:var(--acc)\"':'')+'>'+x[1].replace(/ \\(PPDA\\)| PPDA/,'')+'</th>').join('')+'<th></th></tr>'+\n    G.slice().reverse().map(g=>'<tr'+(g.id===sid?' style=\"background:var(--acc2)\"':'')+'><td class=\"l\">'+md(g.k)+(CUP(g.lg)?' <span class=\"muted\">'+L('欧','EU')+'</span>':'')+'</td><td class=\"tn\"><a href=\"#/m/'+g.id+'\"><span>'+(g.ha==='H'?'':'@')+esc(TN(g.opp))+'</span></a></td><td>'+g.gf+'-'+g.ga+'</td>'+cols.map(c=>'<td>'+tfmt(c,g[c])+'</td>').join('')+'<td><a class=\"muted\" style=\"text-decoration:underline\" href=\"'+link({s:g.id})+'\">'+L('从这场起','from here')+'</a></td></tr>').join('')+'</table></div></div>';\n  return h;\n}\n// match page: both teams, this match vs their season average\nfunction tacMatchHTML(m,A,B){\n  const one=(D,tid)=>{if(!D||!D.games)return null;const g=D.games.find(x=>x.id===m.id);const rest=D.games.filter(x=>x.id!==m.id);return {g,avg:Object.fromEntries(TAC_M.map(([k])=>[k,tacMean(rest.map(x=>x[k]))]))}};\n  const a=one(A),b=one(B);if(!a||!b||!a.g||!b.g)return '';\n  if(!TAC_M.some(([k])=>a.g[k]!=null&&k!=='poss'&&k!=='xg'&&k!=='xga'))return '<div class=\"card\"><h3>'+L('战术对位','Tactical matchup')+'</h3><div class=\"empty\">'+L('这场的战术数据还在补','Tactical data for this match is still being filled in')+'</div></div>';\n  const cell=(x,k)=>{const v=x.g[k],av=x.avg[k];return '<td><b>'+tfmt(k,v)+'</b><br><span class=\"muted\">'+(av?tfmt(k,av.m):'–')+'</span></td>'};\n  return '<div class=\"card\"><h3>'+L('战术对位','Tactical matchup')+'<span>'+L('粗体＝本场，灰字＝赛季平均','bold = this match, grey = season avg')+'</span></h3><table class=\"rlt\"><tr><td class=\"l\"></td><td>'+esc(TN(m.home_name))+'</td><td>'+esc(TN(m.away_name))+'</td></tr>'+TAC_M.map(([k,nm])=>'<tr><td class=\"l\">'+nm+'</td>'+cell(a,k)+cell(b,k)+'</tr>').join('')+'</table><div class=\"legend\">'+L('PPDA 越低说明逼抢越凶。赛季平均不含本场。','Lower PPDA = harder press. Season averages exclude this match.')+' <a style=\"text-decoration:underline\" href=\"#/t/'+m.home_id+'?tab=tactics\">'+L('看全赛季走势','Season trend')+' ›</a></div></div>';\n}\n\nfunction probBar(w,d,l){const pc=x=>Math.round(x*100)+'%';return '<div class=\"pb\"><i class=\"w\" style=\"flex:'+w+'\">'+pc(w)+'</i><i class=\"d\" style=\"flex:'+d+'\">'+pc(d)+'</i><i class=\"l\" style=\"flex:'+l+'\">'+pc(l)+'</i></div>'}\nfunction previewHTML(m,pv){\n  let h='';const t=pv.table;\n  if(pv.prob){const p=pv.prob;h+='<div class=\"card\"><h3>'+L('胜平负概率','Win / draw / loss')+'<span><a href=\"#/l/'+m.league+'/power\">'+L('按球队实力估算','From team strength')+' ›</a></span></h3><div class=\"pv-prob\"><div class=\"nm\"><span>'+esc(TN(m.home_name))+' '+L('胜','win')+'</span><span>'+L('平','Draw')+'</span><span>'+esc(TN(m.away_name))+' '+L('胜','win')+'</span></div>'+probBar(p.w,p.d,p.l)+'</div><div class=\"legend\">'+L('根据两队本赛季的进攻、防守实力和主客场优势计算。足球偶然性大，概率最高的结果也常常不会发生。','Based on both sides\\' attack and defence this season plus home advantage. Football is random: the likeliest result often doesn\\'t happen.')+'</div></div>'}\n  if(t&&(t.home||t.away)){const row=(r,nm,tid)=>r?'<tr><td class=\"l\">'+logo(tid)+' '+esc(TN(nm))+'</td><td><b>'+(r.rank??'-')+'</b></td><td>'+(r.gp??0)+'</td><td>'+(r.w??0)+'-'+(r.d??0)+'-'+(r.l??0)+'</td><td>'+(r.gd>0?'+':'')+(r.gd??0)+'</td><td><b>'+(r.pts??0)+'</b></td></tr>':'';\n    h+='<div class=\"card\"><h3>'+L('积分榜','Table')+'</h3><table class=\"pv\"><tr><td class=\"l\">'+L('球队','Team')+'</td><td>'+L('排名','Pos')+'</td><td>'+L('场','P')+'</td><td>'+L('胜-平-负','W-D-L')+'</td><td>'+L('净胜','GD')+'</td><td>'+L('积分','Pts')+'</td></tr>'+row(t.home,m.home_name,m.home_id)+row(t.away,m.away_name,m.away_id)+'</table></div>'}\n  const form=(list,tid,nm)=>'<div class=\"card\"><h3><span>'+logo(tid)+' '+esc(TN(nm))+' · '+L('近 5 场','Last 5')+'</span><span>'+list.slice().reverse().map(x=>resPill(x,tid)).join(' ')+'</span></h3>'+(list.length?list.map(x=>matchRow(x,true)).join(''):'<div class=\"empty\">'+T('暂无比赛')+'</div>')+'</div>';\n  h+=form(pv.home,m.home_id,m.home_name)+form(pv.away,m.away_id,m.away_name);\n  h+='<div class=\"card\"><h3>'+L('交手记录','Head to head')+'</h3>'+(pv.h2h.length?pv.h2h.map(x=>matchRow(x,true)).join(''):'<div class=\"empty\">'+L('本站收录的比赛里两队还没交过手','No meetings in the data we have')+'</div>')+'</div>';\n  return h;\n}\nfunction evIcon(e){const t=(e.t||'').toLowerCase();if(t.includes('own goal'))return '<span class=\"ic g\" style=\"color:var(--lose)\">OG</span>';if(t.includes('penalty')&&t.includes('miss'))return '<span class=\"ic out\">✕P</span>';if(t.includes('goal')||t.includes('penalty - scored'))return '<span class=\"ic g\">⚽</span>';if(t.includes('red'))return '<span class=\"ic rd\"></span>';if(t.includes('yellow'))return '<span class=\"ic y\"></span>';if(t.includes('substitution'))return '<span class=\"ic in\">⇄</span>';return ''}\nfunction evText(e){const t=(e.t||'').toLowerCase();\n  if(t.includes('substitution'))return '<span class=\"ic in\">↑</span>'+esc(e.p[0]||'')+'<small><span class=\"ic out\">↓</span>'+esc(e.p[1]||'')+'</small>';\n  if(t.includes('goal')&&!t.includes('own')){const sub=/penalty/.test(t)?(T('点球')):/free-kick/.test(t)?(T('任意球')):/header/.test(t)?(T('头球')):'';return '<b>'+esc(e.p[0]||'')+'</b>'+(sub?' <span class=\"muted\">'+sub+'</span>':'')+(e.p[1]?('<small>'+T('助攻：'))+esc(e.p[1])+'</small>':'')}\n  return esc(e.p.filter(Boolean).join(' / '))+(t.includes('own')?('<small>'+T('乌龙球')+'</small>'):'')}\nfunction eventsHTML(m,d){\n  const ev=d.events.filter(e=>!e.so);const so=d.events.filter(e=>e.so);\n  if(!ev.length)return ('<div class=\"card\"><div class=\"empty\">'+T('暂无事件')+'</div></div>');\n  const row=e=>{const home=e.team===m.home_id;const body=evIcon(e)+' '+evText(e);return '<div class=\"ev\"><div class=\"lft\">'+(home?body:'')+'</div><div class=\"mn\">'+esc(e.m)+'</div><div class=\"r\">'+(home?'':body)+'</div></div>'};\n  return '<div class=\"card\"><h3><span>'+esc(TN(m.home_name))+'</span><span>'+esc(TN(m.away_name))+'</span></h3>'+ev.map(row).join('')+'</div>'+(so.length?('<div class=\"card\"><h3>'+T('点球大战')+'</h3>')+so.map(row).join('')+'</div>':'');\n}\nfunction lineupHTML(m,d){\n  const side=(TM,who)=>{if(!TM)return '';const ps=TM.players;const st=ps.filter(p=>p.st).sort((a,b)=>(a.place||99)-(b.place||99));const bench=ps.filter(p=>!p.st);\n    const evs=d.events;const marks=p=>{let s='';const g=evs.filter(e=>!e.so&&/goal/i.test(e.t)&&!/own/i.test(e.t)&&e.pid[0]===p.id).length;const a=evs.filter(e=>!e.so&&/goal/i.test(e.t)&&e.pid[1]===p.id&&!/substitution/i.test(e.t)).length;const og=evs.filter(e=>/own goal/i.test(e.t)&&e.pid[0]===p.id).length;\n      if(g)s+='<span class=\"ic g\">⚽'+(g>1?'×'+g:'')+'</span>';if(a)s+='<span class=\"ic g\">A'+(a>1?'×'+a:'')+'</span>';if(og)s+='<span class=\"ic g\" style=\"color:var(--lose)\">OG</span>';if(p.s.yc)s+='<span class=\"ic y\"></span>';if(p.s.rc)s+='<span class=\"ic rd\"></span>';\n      if(p.si)s+='<span class=\"ic in\">↑'+(p.in??'')+'\\'</span>';if(p.so&&p.out!=null)s+='<span class=\"ic out\">↓'+p.out+'\\'</span>';return s};\n    const li=p=>'<a class=\"pl\" href=\"#/p/'+p.id+'\"><span class=\"no\">'+esc(p.no||'')+'</span><span class=\"nm\">'+esc(p.name)+' '+marks(p)+'</span><span class=\"ps\">'+esc(p.pos==='SUB'?'':p.pos)+(m.ratings?rbadge(m.ratings.r[p.id]):'')+'</span></a>';\n    return '<div class=\"card\"><h3><span>'+logo(TM.id)+' '+esc(TN(TM.name))+'</span><span>'+esc(TM.formation||'')+'</span></h3>'+(st.length?st.map(li).join(''):('<div class=\"empty\">'+T('首发未公布')+'</div>'))+(bench.length?('<h3 style=\"border-top:1px solid var(--line)\">'+T('替补')+'</h3>')+bench.map(li).join(''):'')+'</div>'};\n  return side(d.teams.home)+side(d.teams.away);\n}\nfunction statsHTML(d){\n  if(!d.stats||!d.stats.length)return ('<div class=\"card\"><div class=\"empty\">'+T('暂无技术统计')+'</div></div>');\n  const by={};d.stats.forEach(s=>by[s.k]=s);\n  const rows=STATORDER.filter(k=>by[k]).map(k=>{const s=by[k];let h=parseFloat(s.h)||0,a=parseFloat(s.a)||0;const pct=k.endsWith('Pct');if(pct&&h<=1&&a<=1){h*=100;a*=100}const tot=pct?100:(h+a)||1;\n    const f=v=>pct?(v.toFixed?(+v).toFixed(0):v)+'%':s.h===undefined?'':v;\n    return '<div class=\"bar\"><div class=\"lab\"><b>'+(pct?h.toFixed(0)+'%':esc(s.h))+'</b><span>'+(STATZH[k]||esc(s.l))+'</span><b>'+(pct?a.toFixed(0)+'%':esc(s.a))+'</b></div><div class=\"tr\"><i><b style=\"width:'+(h/tot*100)+'%\"></b></i><i><b style=\"width:'+(a/tot*100)+'%\"></b></i></div></div>'});\n  return '<div class=\"card\">'+rows.join('')+'</div>';\n}\nfunction pstatsHTML(m,d){\n  const tb=TM=>{if(!TM)return '';const ps=TM.players.filter(p=>p.st||p.si);if(!ps.length)return '';\n    const gk=p=>/^G/.test(p.pos);\n    return '<div class=\"card\"><h3>'+logo(TM.id)+' '+esc(TN(TM.name))+('</h3><div class=\"scroll\"><table><tr><th class=\"l\">'+T('球员')+'</th><th>'+T('位置')+'</th><th>'+T('分钟')+'</th><th>'+T('进球')+'</th><th>'+T('助攻')+'</th><th>'+T('射门')+'</th><th>'+T('射正')+'</th><th>'+T('犯规')+'</th><th>'+T('被犯规')+'</th><th>'+T('越位')+'</th><th>'+T('黄')+'</th><th>'+T('红')+'</th><th>'+T('扑救')+'</th><th>'+T('失球')+'</th>'+(m.ratings?'<th>'+L('评分','Rating')+'</th>':'')+'</tr>')+\n    ps.map(p=>{const s=p.s;return '<tr><td class=\"tn\"><a href=\"#/p/'+p.id+'\"><span>'+esc(p.short||p.name)+'</span></a></td><td>'+esc(p.pos==='SUB'?(T('替补')):p.pos)+'</td><td>'+(s.mins||0)+'</td><td>'+(s.goals?'<b>'+s.goals+'</b>':0)+'</td><td>'+(s.assists?'<b>'+s.assists+'</b>':0)+'</td><td>'+(s.shots||0)+'</td><td>'+(s.sot||0)+'</td><td>'+(s.fc||0)+'</td><td>'+(s.fs||0)+'</td><td>'+(s.offs||0)+'</td><td>'+(s.yc||0)+'</td><td>'+(s.rc||0)+'</td><td>'+(gk(p)?s.saves||0:'-')+'</td><td>'+(gk(p)?s.conc||0:'-')+'</td>'+(m.ratings?'<td>'+(rbadge(m.ratings.r[p.id])||'–')+'</td>':'')+'</tr>'}).join('')+'</table></div></div>'};\n  return tb(d.teams.home)+tb(d.teams.away)+('<div class=\"muted\" style=\"padding:0 4px\">'+T('分钟数根据换人和红牌时间估算。')+'</div>');\n}\nasync function vTeam(id,q){\n  navOn('comps');setHead((T('球队')),true);app.innerHTML=('<div class=\"loading\">'+T('加载中')+'…</div>');\n  try{\n    const requested=location.hash;\n    const lg=q.get('league')||'';const r=await api('/api/team/'+id+(lg?'?league='+lg:''),120e3);\n    if(requested!==location.hash)return;\n    setHead(TN(r.name)||(T('球队')),true);\n    const domestic=LZ[r.league]&&!CUP(r.league)?r.league:r.matches.find(m=>LZ[m.league]&&!CUP(m.league))?.league;\n    const tab=q.get('tab')||'fixtures';\n    const tabs='<div class=\"tabs\">'+[['fixtures',(T('赛程'))],['squad',(T('阵容'))],['players',(T('球员数据'))],...(domestic?[['power',L('实力','Strength')],['style',L('风格','Style')]]:[]),['tactics',L('战术','Tactics')]].map(([t,zh])=>'<a class=\"'+(t===tab?'on':'')+'\" href=\"#/t/'+id+'?league='+(t==='power'||t==='style'?domestic:r.league||lg)+'&tab='+t+'\">'+zh+'</a>').join('')+'</div>';\n    let h='<div class=\"card mh\">'+logo(id,1)+'<div style=\"font-weight:700;font-size:18px;margin-top:6px\">'+esc(TN(r.name))+'</div><div class=\"st\">'+''+'</div>'+starBtn(id)+'</div>'+tabs;\n    if(tab==='power'&&domestic){\n      const [trend,rating]=await Promise.all([api('/api/teamtrend?league='+domestic,300e3),api('/api/teamrating?league='+domestic,300e3)]);\n      h+=trendHTML(trend,id,q)+teamScheduleHTML(rating,id);\n    }else if(tab==='style'&&domestic){\n      h+=styleHTML(await api('/api/style?league='+domestic,300e3),id);\n    }else if(tab==='tactics'){\n      h+=tacticsHTML(await api('/api/tactics/'+id,300e3),id,q);\n    }else if(tab==='fixtures'){\n      const past=r.matches.filter(m=>m.completed).slice(-5);\n      const form=past.map(m=>{const me=m.home_id===id?m.home_score:m.away_score,op=m.home_id===id?m.away_score:m.home_score;return '<span class=\"res '+(me>op?'W':me<op?'L':'D')+'\">'+(me>op?(T('胜')):me<op?(T('负')):(T('平')))+'</span>'}).join(' ');\n      h+=(form?('<div class=\"card\"><h3>'+T('近 5 场')+' <span>')+form+'</span></h3></div>':'')+'<div class=\"card\">'+(r.matches.map(m=>{const lgz='<span class=\"muted\">'+(LZ[m.league]||'')+'</span> ';return matchRow(m,true).replace('<div class=\"t\">','<div class=\"t\">'+lgz+'<br>')}).join('')||('<div class=\"empty\">'+T('暂无比赛')+'</div>'))+'</div>';\n    }else if(tab==='squad'){\n      const ps=(r.squad&&r.squad.players)||[];\n      if(!ps.length)h+=('<div class=\"card\"><div class=\"empty\">'+T('暂无阵容数据')+'</div></div>');\n      else{const grp={};ps.forEach(p=>{const g=(p.pos||'?')[0];(grp[g]=grp[g]||[]).push(p)});\n        h+=['G','D','M','F'].concat(Object.keys(grp).filter(g=>!'GDMF'.includes(g))).filter(g=>grp[g]).map(g=>'<div class=\"card\"><h3>'+(POSZH[g]||(T('其他')))+'<span>'+grp[g].length+L(' 人','')+'</span></h3>'+grp[g].sort((a,b)=>(+a.no||99)-(+b.no||99)).map(p=>'<a class=\"pl\" href=\"#/p/'+p.id+'\"><span class=\"no\">'+esc(p.no)+'</span><span class=\"nm\">'+esc(p.name)+(p.inj?(' <span class=\"pill\" style=\"background:#fbe9e6;color:var(--lose)\">'+T('伤')+'</span>'):'')+'</span><span class=\"muted\">'+esc(p.nat)+(p.age?' · '+p.age+L('岁',''):'')+'</span></a>').join('')+'</div>').join('')}\n    }else{\n      app.innerHTML=h+('<div class=\"loading\">'+T('加载中')+'…</div>');\n      const p=await api('/api/players?team='+id+'&sort=mins&from='+encodeURIComponent(seasonStart().toISOString()));\n      h+=playersTable(p.players,'mins',true);\n    }\n    if(requested!==location.hash)return;\n    app.innerHTML=h;bindStar(id,r.name);\n    const readout=document.getElementById('trend-readout');\n    if(readout)readout.closest('.card').querySelector('svg').onclick=e=>{const point=e.target.closest('[data-trend]');if(point)readout.textContent=point.dataset.trend};\n  }catch(e){err(e)}\n}\nconst PCOLS=[['apps',(T('出场'))],['mins',(T('分钟'))],['goals',(T('进球'))],['assists',(T('助攻'))],['xg','xG'],['xa','xA'],['shots',(T('射门'))],['sot',(T('射正'))],['yc',(T('黄牌'))],['rc',(T('红牌'))],['saves',(T('扑救'))]];\nfunction playersTable(ps,sort,noTeam,extra,emptyMsg){\n  if(!ps.length)return '<div class=\"card\"><div class=\"empty\">'+(emptyMsg||T('这个时间段内没有数据。'))+'</div></div>';\n  return ('<div class=\"card\"><div class=\"scroll\"><table><tr><th>#</th><th class=\"l\">'+T('球员')+'</th>')+(noTeam?('<th>'+T('位置')+'</th>'):('<th class=\"l\">'+T('球队')+'</th>'))+(extra?'<th style=\"color:var(--acc)\">'+extra[1]+'</th>':'')+PCOLS.map(([k,zh])=>'<th'+(k===sort?' style=\"color:var(--acc)\"':'')+'>'+zh+'</th>').join('')+'</tr>'+\n  ps.map((p,i)=>'<tr><td class=\"rk\">'+(i+1)+'</td><td class=\"tn\"><a href=\"#/p/'+p.id+'\"><span>'+esc(p.name)+'</span></a></td>'+(noTeam?'<td>'+esc(p.pos||'')+'</td>':'<td class=\"tn\"><a href=\"#/t/'+p.team_id+'\">'+logo(p.team_id)+'<span>'+esc(TN(p.tname||''))+'</span></a></td>')+(extra?'<td><b>'+extra[2](p)+'</b></td>':'')+PCOLS.map(([k])=>{const v=k==='xg'||k==='xa'?(p[k]==null?'–':(+p[k]).toFixed(1)):(p[k]||0);return '<td>'+(k===sort?'<b>'+v+'</b>':v)+'</td>'}).join('')+'</tr>').join('')+'</table></div></div>';\n}\nfunction rangeFilters(q,extraHTML){\n  const ok=s=>/^\\d{4}-\\d{2}-\\d{2}$/.test(s||'')&&!isNaN(parseYmd(s));\n  let from=ok(q.get('from'))?q.get('from'):ymd(seasonStart()),to=ok(q.get('to'))?q.get('to'):ymd(new Date());\n  if(from>to)[from,to]=[to,from];\n  return {from,to,html:('<div class=\"filters\"><label>'+T('开始')+'<input type=\"date\" id=\"f_from\" value=\"')+from+('\"></label><label>'+T('结束')+'<input type=\"date\" id=\"f_to\" value=\"')+to+'\"></label>'+(extraHTML||'')+('</div><div class=\"quick\"><button data-r=\"season\">'+T('本赛季')+'</button><button data-r=\"30\">'+T('近 30 天')+'</button><button data-r=\"7\">'+T('近 7 天')+'</button></div>')};\n}\nfunction bindFilters(base,q){\n  const go=src=>{const p=new URLSearchParams(q);p.set('from',$('#f_from').value);p.set('to',$('#f_to').value);\n    const lg=$('#f_lg');if(lg)p.set('lg',lg.value);const so=$('#f_sort');if(so)p.set('sort',so.value);const mi=$('#f_min');if(mi&&src===mi)p.set('min',mi.value);else p.delete('min');location.hash=base+'?'+p.toString()};\n  app.querySelectorAll('.filters input,.filters select').forEach(e=>e.onchange=()=>go(e));\n  app.querySelectorAll('.quick button').forEach(b=>b.onclick=()=>{const r=b.dataset.r;const to=new Date();$('#f_to').value=ymd(to);$('#f_from').value=r==='season'?ymd(seasonStart()):ymd(addDays(to,1-(+r)));go()});\n}\nasync function vStats(q,fixedLeague,tabs){\n  if(!fixedLeague){navOn('stats');setHead((T('球员数据')))}\n  const SK=['goals','assists','ga','g90','a90','ga90','xg','xa','xg90','xa90','gmxg','xgmg','shots','sot','mins','apps','yc','rc','saves'];\n  const sort=SK.includes(q.get('sort'))?q.get('sort'):'goals';const lg=fixedLeague||(['leagues','uefa','all',...LG.map(x=>x[0])].includes(q.get('lg'))?q.get('lg'):'leagues');\n  const lgSel=fixedLeague?'':('<label>'+T('赛事')+'<select id=\"f_lg\">')+[['leagues',(T('五大联赛'))],['uefa',(T('欧战'))],['all',(T('全部'))],...LG].map(([k,zh])=>'<option value=\"'+k+'\"'+(k===lg?' selected':'')+'>'+zh+'</option>').join('')+'</select></label>';\n  const sortSel=('<label>'+T('排序')+'<select id=\"f_sort\">')+[['goals',(T('进球'))],['assists',(T('助攻'))],['ga',(T('进球+助攻'))],['g90',L('每90分钟进球','Goals per 90')],['a90',L('每90分钟助攻','Assists per 90')],['ga90',L('每90分钟进球+助攻','G+A per 90')],['xg',L('xG（预期进球）','xG (expected goals)')],['xa',L('xA（预期助攻）','xA (expected assists)')],['xg90',L('每90分钟 xG','xG per 90')],['xa90',L('每90分钟 xA','xA per 90')],['gmxg',L('进球超出 xG','Goals above xG')],['xgmg',L('进球低于 xG','Goals below xG')],['shots',(T('射门'))],['sot',(T('射正'))],['mins',(T('出场分钟'))],['apps',(T('出场次数'))],['yc',(T('黄牌'))],['rc',(T('红牌'))],['saves',(T('扑救'))]].map(([k,zh])=>'<option value=\"'+k+'\"'+(k===sort?' selected':'')+'>'+zh+'</option>').join('')+'</select></label>';\n  const per90=/90$/.test(sort);\n  const rq=rangeFilters(q),days=Math.round((parseYmd(rq.to)-parseYmd(rq.from))/864e5)+1;\n  const MINS=['90','180','270','450','900','1350'];\n  const mn=MINS.includes(q.get('min'))?q.get('min'):days<=10?'90':days<=35?'270':'450';\n  const minSel=per90?('<label>'+L('至少出场','Min. minutes')+'<select id=\"f_min\">')+MINS.map(v=>'<option value=\"'+v+'\"'+(v===mn?' selected':'')+'>'+v+L(' 分钟',' min')+'</option>').join('')+'</select></label>':'';\n  const f=rangeFilters(q,lgSel+sortSel+minSel);\n  const base=fixedLeague?'#/l/'+fixedLeague+'/players':'#/stats';\n  app.innerHTML=(tabs||'')+'<div class=\"card\">'+f.html+('</div><div class=\"loading\">'+T('加载中')+'…</div>');bindFilters(base,q);\n  try{\n    const p=await api('/api/players?league='+lg+'&sort='+sort+(per90?'&min='+mn:'')+'&from='+encodeURIComponent(parseYmd(f.from).toISOString())+'&to='+encodeURIComponent(addDays(parseYmd(f.to),1).toISOString()));\n    const st=await api('/api/status',30e3).catch(()=>null);\n    const note=st&&st.completed>st.withDetails?('<div class=\"muted\" style=\"padding:0 4px 10px\">'+T('本赛季已完赛')+' ')+st.completed+(' '+T('场，已收录球员数据')+' ')+st.withDetails+(' '+T('场，其余正在后台补全。')+'</div>'):'';\n    const P90={g90:[L('每90进球','G/90'),p=>p.goals],a90:[L('每90助攻','A/90'),p=>p.assists],ga90:[L('每90进球+助攻','G+A/90'),p=>p.goals+p.assists]}[sort];\n    const X90={xg90:[L('每90 xG','xG/90'),p=>p.xg],xa90:[L('每90 xA','xA/90'),p=>p.xa]}[sort];\n    const xSort=/^(xg|xa|xg90|xa90|gmxg|xgmg)$/.test(sort),diff=sort==='gmxg'||sort==='xgmg';\n    const extra=P90?['p90',P90[0],x=>(P90[1](x)*90/Math.max(1,x.mins)).toFixed(2)]:X90?['x90',X90[0],x=>((X90[1](x)||0)*90/Math.max(1,x.xgm)).toFixed(2)]:diff?['gmxg',L('进球−xG','G−xG'),x=>{const d=(x.gx||0)-(x.xg||0);return (d>0?'+':'')+d.toFixed(1)+((x.xg||0)>=3&&Math.abs(d)>=2*Math.sqrt(x.xg)?' ⚑':'')}]:sort==='ga'?['ga',L('进球+助攻','G+A'),x=>(x.goals||0)+(x.assists||0)]:null;\n    const xNote=xSort?'<div class=\"muted\" style=\"padding:0 4px 10px\">'+L('xG（预期进球）是把每次射门按位置、角度、方式估算的进球概率加起来，含点球；xA 是队友射门的 xG 记在传球人头上。只统计有详细数据的比赛。'+(diff?'「进球−xG」也只算这些比赛的进球。⚑ 表示差距超过随机波动（约 2 个标准差，xG 至少 3 才判断），更可能是真本事或者一直在走运；没有 ⚑ 的差距，靠运气就足以解释。':''),'xG adds up the scoring chance of every shot (position, angle, type; penalties included); xA credits a teammate\\'s shot xG to the passer. Only matches with detailed stats count.'+(diff?' G−xG uses goals from those matches only. ⚑ = the gap is beyond normal random swing (about 2 standard deviations, judged once xG reaches 3); gaps without ⚑ can be luck alone.':''))+'</div>':'';\n    const emptyMsg=per90?L('这个时间段内没有出场满 '+mn+' 分钟的球员，可以调低「至少出场」或拉长时间。','No player reached '+mn+' minutes in this period. Lower the minimum or widen the dates.'):L('这个时间段内没有符合条件的球员。','No players match these filters in this period.');\n    app.querySelector('.loading').outerHTML=note+xNote+(per90?'<div class=\"muted\" style=\"padding:0 4px 10px\">'+L('只统计出场满 '+mn+' 分钟的球员。','Players with at least '+mn+' minutes.')+'</div>':'')+playersTable(p.players,sort==='ga'||per90||diff?'':sort,false,extra,emptyMsg);\n  }catch(e){err(e)}\n}\n// finishing: goals vs xG, with the normal random swing (Poisson: sd ≈ √xG) so a gap is only called real when it is beyond luck\nfunction finVerdict(g,x,what){\n  if(x<3)return L('机会总量还太少（'+what+'不到 3），差距主要是运气，暂时看不出水平。','Too few chances so far (under 3 '+what+'); any gap is mostly luck.');\n  const z=(g-x)/Math.sqrt(x);\n  if(z>=2)return L('明显多于机会应得的，超出了随机波动：可能是真本事，也可能是运气好。这样的超出往往会部分回落。','Well above what the chances were worth, beyond random swing: real skill or a hot streak. Gaps like this often shrink later.');\n  if(z>=1)return L('略多于机会应得的，但还在正常波动范围内。','A bit above the chances, but within normal swing.');\n  if(z>-1)return L('和机会质量基本相符。','In line with the chances.');\n  if(z>-2)return L('略少于机会应得的，仍在正常波动范围内。','A bit below the chances, still within normal swing.');\n  return L('明显少于机会应得的，超出了随机波动：机会不差，是没把握住。','Well below what the chances were worth, beyond random swing: good chances, not taken.');\n}\nfunction finishHTML(ms){\n  const c=ms.filter(m=>m.hasx);const mins=ms.reduce((s,m)=>s+(m.mins||0),0),cm=c.reduce((s,m)=>s+(m.mins||0),0);\n  if(!c.length||cm<90)return '';\n  const S=k=>c.reduce((s,m)=>s+(+m[k]||0),0);\n  const g=S('goals'),xg=S('xg'),a=S('assists'),xa=S('xa'),sh=S('shots'),sot=S('sot');\n  const sd=v=>Math.sqrt(Math.max(v,0.5));\n  const row=(lab,act,exp,what)=>{const d=act-exp,band=2*sd(exp);\n    return '<div style=\"padding:10px 12px;border-top:1px solid var(--line)\"><div style=\"display:flex;justify-content:space-between;align-items:baseline\"><b>'+lab+'</b><span><b style=\"font-size:18px\">'+act+'</b> <span class=\"muted\">vs '+exp.toFixed(1)+'</span> <b style=\"color:'+(exp>=3&&Math.abs(d)>=2*sd(exp)?(d>0?'var(--acc)':'#e06c5a'):'var(--sub)')+'\">'+(d>0?'+':'')+d.toFixed(1)+'</b></span></div>'+\n      '<div class=\"muted\" style=\"margin-top:4px\">'+L('正常波动约 ±'+band.toFixed(1)+'。','Normal swing about ±'+band.toFixed(1)+'.')+' '+finVerdict(act,exp,what)+'</div></div>'};\n  let h='<div class=\"card\"><h3>'+L('射术：进球 vs xG','Finishing: goals vs xG')+'</h3>';\n  h+=row(L('进球','Goals'),g,xg,'xG')+row(L('助攻','Assists'),a,xa,'xA');\n  if(sh)h+='<div class=\"muted\" style=\"padding:10px 12px;border-top:1px solid var(--line)\">'+L('每次射门 xG '+(xg/sh).toFixed(2)+'（机会质量），射正率 '+Math.round(100*sot/sh)+'%，'+sh+' 次射门。','xG per shot '+(xg/sh).toFixed(2)+' (chance quality), '+Math.round(100*sot/sh)+'% on target, '+sh+' shots.')+'</div>';\n  h+='<div class=\"legend\">'+(cm<mins?L('只统计有详细数据的比赛（'+cm+'/'+mins+' 分钟）。','Only matches with detailed stats ('+cm+'/'+mins+' min).')+' ':'')+L('xG 含点球。','xG includes penalties.')+'</div></div>';\n  return h;\n}\nasync function vPlayer(id,q){\n  navOn('');setHead((T('球员')),true);\n  const f=rangeFilters(q);\n  app.innerHTML='<div class=\"card\">'+f.html+('</div><div class=\"loading\">'+T('加载中')+'…</div>');bindFilters('#/p/'+id,q);\n  try{\n    const r=await api('/api/player/'+id+'?from='+encodeURIComponent(parseYmd(f.from).toISOString())+'&to='+encodeURIComponent(addDays(parseYmd(f.to),1).toISOString()));\n    const ms=r.matches;\n    if(!ms.length){app.querySelector('.loading').outerHTML=('<div class=\"card\"><div class=\"empty\">'+T('这个时间段内没有出场记录')+'</div></div>');return}\n    setHead(ms[0].name,true);\n    let CMP=null;try{CMP=JSON.parse(localStorage.getItem('cmp')||'null')}catch(e){}\n    const other=CMP&&String(CMP.id)!==String(id)?CMP:null;\n    const cmpBtn='<button class=\"star\" id=\"cmpbtn\">'+(other?L('⚖ 和 '+esc(other.name)+' 对比','⚖ Compare with '+esc(other.name)):L('⚖ 加入对比','⚖ Add to compare'))+'</button>';\n    const TT={apps:ms.length,starts:0,mins:0,goals:0,assists:0,shots:0,sot:0,yc:0,rc:0,saves:0,conc:0};ms.forEach(m=>{for(const k in TT)if(k!=='apps')TT[k]+=m[k==='starts'?'starter':k]||0});\n    const box=(v,l)=>'<div style=\"flex:1;text-align:center;padding:10px 0\"><div style=\"font-size:20px;font-weight:800\">'+v+'</div><div class=\"muted\">'+l+'</div></div>';\n    const gk=/^G/.test(ms[0].pos||'');\n    let h='<div class=\"card\"><h3>'+esc(ms[0].name)+' <span>'+esc(TN(ms[0].tname||''))+' · '+esc(ms[0].pos||'')+'</span></h3><div style=\"display:flex\">'+box(TT.apps,(T('出场')))+box(TT.mins,(T('分钟')))+(gk?box(TT.saves,(T('扑救')))+box(TT.conc,(T('失球'))):box(TT.goals,(T('进球')))+box(TT.assists,(T('助攻'))))+'</div><div style=\"display:flex;border-top:1px solid var(--line)\">'+box(TT.starts,(T('首发')))+box(TT.shots,(T('射门')))+box(TT.sot,(T('射正')))+box(TT.yc+'/'+TT.rc,(T('黄/红')))+'</div><div style=\"padding:0 12px 12px\">'+cmpBtn+'</div></div>';\n    if(!gk)h+=finishHTML(ms);\n    h+=rcurveHTML(ms);\n    h+='<div class=\"card\" id=\"rating\"><h3>'+L('系统评分','System rating')+'</h3><div class=\"loading\">'+T('加载中')+'…</div></div>';\n    h+='<div class=\"card\" id=\"similar\"><h3>'+L('风格相似的球员','Similar players')+'</h3><div class=\"loading\">'+T('加载中')+'…</div></div>';\n    h+=('<div class=\"card\"><h3>'+T('逐场数据')+'</h3><div class=\"scroll\"><table><tr><th class=\"l\">'+T('日期')+'</th><th class=\"l\">'+T('对手')+'</th><th>'+T('比分')+'</th><th>'+T('分钟')+'</th><th>'+T('进球')+'</th><th>'+T('助攻')+'</th><th>xG</th><th>xA</th><th>'+T('射门')+'</th><th>'+T('射正')+'</th><th>'+T('黄')+'</th><th>'+T('红')+'</th><th>'+L('评分','Rating')+'</th></tr>')+\n      ms.map(m=>{const home=m.team_id===m.home_id;const opp=home?m.away_name:m.home_name;const oppId=home?m.away_id:m.home_id;return '<tr><td class=\"l\"><a href=\"#/m/'+m.match_id+'\">'+md(m.kickoff)+'</a><br><span class=\"muted\">'+(LZ[m.league]||'')+'</span></td><td class=\"tn\"><a href=\"#/m/'+m.match_id+'\">'+logo(oppId)+'<span>'+esc(TN(opp))+'</span><i style=\"font-style:normal;flex:none;font-size:11px;line-height:16px;color:var(--sub);border:1px solid var(--line);border-radius:4px;padding:0 4px\">'+(home?L('主','H'):L('客','A'))+'</i></a></td><td>'+m.home_score+'-'+m.away_score+'</td><td>'+m.mins+(m.starter?'':'<span class=\"muted\">*</span>')+'</td><td>'+(m.goals?'<b>'+m.goals+'</b>':0)+'</td><td>'+(m.assists?'<b>'+m.assists+'</b>':0)+'</td><td>'+(m.xg==null?'–':(+m.xg).toFixed(2))+'</td><td>'+(m.xa==null?'–':(+m.xa).toFixed(2))+'</td><td>'+m.shots+'</td><td>'+m.sot+'</td><td>'+m.yc+'</td><td>'+m.rc+'</td><td>'+(rbadge(m.r)||'–')+'</td></tr>'}).join('')+('</table></div><div class=\"legend\">* '+L('替补登场；主/客 指本场是主场还是客场','came off the bench; H/A = home or away')+'</div></div>');\n    app.querySelector('.loading').outerHTML=h;\n    const cb=$('#cmpbtn');if(cb)cb.onclick=()=>{if(other){location.hash='#/cmp?a='+other.id+'&b='+id+'&from='+f.from+'&to='+f.to;return}\n      try{localStorage.setItem('cmp',JSON.stringify({id:String(id),name:ms[0].name}))}catch(e){}cb.textContent=L('已加入 ✓ 再打开另一名球员点「对比」','Added ✓ Open another player and tap Compare')};\n    loadRating(id);loadSimilar(id,q);\n  }catch(e){err(e)}\n}\nasync function loadRating(id){\n  const box=$('#rating');if(!box)return;\n  try{const r=await api('/api/rating/'+id);box.innerHTML=ratingHTML(r)}\n  catch(e){box.innerHTML='<h3>'+L('系统评分','System rating')+'</h3><div class=\"empty\">'+L('数据不足，暂时无法评分','Not enough data to rate yet')+'</div>'}\n}\n// radar + bars: percentile against every player in the same position with 450+ minutes this season\nfunction pctlHTML(r){\n  const P=r.pctl,rows=P.rows,n=rows.length,G={FWD:L('前锋','forwards'),MID:L('中场','midfielders'),DEF:L('后卫','defenders'),GK:L('门将','goalkeepers')};\n  const col=p=>p>=80?'#16a34a':p>=60?'#65a30d':p>=40?'#ca8a04':p>=20?'#ea580c':'#dc2626';\n  const nm=x=>L(x.zh,x.en),fv=x=>x.pct?Math.round(x.v*100)+'%':(Math.round(x.v*100)/100).toFixed(2);\n  const S=300,c=S/2,R=96,pt=(i,f)=>{const a=-Math.PI/2+2*Math.PI*i/n;return[c+Math.cos(a)*R*f,c+Math.sin(a)*R*f]};\n  let svg='<svg viewBox=\"-60 0 '+(S+120)+' '+S+'\" style=\"width:100%;max-width:360px;display:block;margin:4px auto 0\" role=\"img\" aria-label=\"'+L('同位置百分位雷达图','Percentile radar')+'\">';\n  for(const f of [0.25,0.5,0.75,1])svg+='<polygon points=\"'+rows.map((_,i)=>pt(i,f).join(',')).join(' ')+'\" fill=\"none\" stroke=\"#dfe5e2\" stroke-width=\"1\"/>';\n  rows.forEach((_,i)=>{const[x,y]=pt(i,1);svg+='<line x1=\"'+c+'\" y1=\"'+c+'\" x2=\"'+x+'\" y2=\"'+y+'\" stroke=\"#dfe5e2\" stroke-width=\"1\"/>'});\n  svg+='<polygon points=\"'+rows.map((x,i)=>pt(i,Math.max(0.03,x.p/100)).join(',')).join(' ')+'\" fill=\"rgba(22,163,74,.18)\" stroke=\"#16a34a\" stroke-width=\"2\" stroke-linejoin=\"round\"/>';\n  rows.forEach((x,i)=>{const[px,py]=pt(i,Math.max(0.03,x.p/100));svg+='<circle cx=\"'+px+'\" cy=\"'+py+'\" r=\"3.5\" fill=\"'+col(x.p)+'\"/>';\n    const[lx,ly]=pt(i,1.2);const anc=Math.abs(lx-c)<8?'middle':lx<c?'end':'start';\n    svg+='<text x=\"'+lx+'\" y=\"'+ly+'\" text-anchor=\"'+anc+'\" dominant-baseline=\"middle\" font-size=\"12\" fill=\"#5b6660\">'+esc(L(x.zh.replace(/（.*）/,''),x.en.replace(/ \\(.*\\)/,'')))+'</text>'});\n  svg+='</svg>';\n  let h='<div class=\"rsec\">'+L('同位置百分位','Percentile vs '+G[r.grp])+'</div>'+svg+'<div style=\"padding:0 12px 6px\">'+\n    rows.map(x=>'<div class=\"rrow\"><div class=\"rname\">'+nm(x)+'</div><div class=\"rbar\"><i style=\"width:'+Math.max(2,x.p)+'%;background:'+col(x.p)+'\"></i></div><div class=\"rval\"><b>'+x.p+'</b> <span class=\"muted\">'+fv(x)+'</span></div></div>').join('')+'</div>';\n  h+='<div class=\"legend\">'+L('数字表示本赛季在 '+P.pool+' 名出场满 450 分钟的'+G[r.grp]+'里超过了百分之多少的人（每90分钟数据，含欧战）。50 是中位数，80 以上属于前 20%。','Share of the '+P.pool+' '+G[r.grp]+' with 450+ minutes this season that he beats (per 90, incl. UEFA games). 50 is the median; 80+ is the top 20%.')+'</div>';\n  return h;\n}\nfunction ratingHTML(r){\n  const f1=x=>x==null||!isFinite(x)?'–':(Math.round(x*100)/100).toFixed(2);\n  const pc=x=>x==null||!isFinite(x)?'–':Math.round(x*100)+'%';\n  const fv=(row,x)=>row.pct?pc(x):f1(x);\n  const col=s=>s>=65?'#16a34a':s>=45?'#ca8a04':'#dc2626';\n  const row=(name,s,label)=>'<div class=\"rrow\"><div class=\"rname\">'+name+'</div><div class=\"rbar\"><i style=\"width:'+(s==null?0:s)+'%;background:'+(s==null?'#9ca3af':col(s))+'\"></i></div><div class=\"rval\"><b>'+(s==null?'–':s)+'</b> '+label+'</div></div>';\n  const fs=r.form.score,fit=r.fit.score,lv=r.level.score;\n  const fl=fs==null?L('场次太少','Too few games'):fs>=65?L('火热','Hot'):fs>=45?L('正常','Normal'):fs>=30?L('偏低迷','Below par'):L('低迷','Slump');\n  const ll=lv==null?L('数据不足','No data'):lv>=75?L('顶尖','Elite'):lv>=60?L('出色','Very good'):lv>=45?L('中等','Average'):L('偏弱','Below average');\n  const fitl=fit>=70?L('核心','Key player'):fit>=50?L('合适','Good fit'):L('一般','Loose fit');\n  const CV={peak:L('正处于巅峰期','At his peak'),rising:L('还在上升期','Still rising'),holding:L('过了巅峰年龄，但水平还在','Past peak age, level holding'),declining:L('已过巅峰，近几季在下滑','Past his peak, declining'),below:L('本赛季低于往年最好水平','Below his best seasons'),pending:L('往期数据补充中','Past seasons loading'),nohist:L('没有往期五大联赛数据','No past top-5 league data')};\n  const V={hot:L('状态火热','In great form'),normal:L('状态正常','Form is normal'),dip:L('暂时状态不好，调整调整就可以','A temporary dip, should bounce back'),decline:L('不只是近期问题，可能在走下坡','More than a dip: possible decline'),insufficient:L('出场太少，暂时没法判断','Too few appearances to judge')};\n  const G={FWD:L('前锋','Forward'),MID:L('中场','Midfielder'),DEF:L('后卫','Defender'),GK:L('门将','Goalkeeper')};\n  const nm=x=>L(x.zh,x.en);\n  const why=[];const F=r.finishing||{};\n  if(r.cause==='finishing'&&F.xgR!=null)why.push(L('拿到的机会质量没降（xG 是平时的 '+pc(F.xgR)+'），但最近 '+r.form.n+' 场预期能进 '+f1(F.xg)+' 个，实际少进了 '+f1(-F.gMinusXg)+' 个。机会还在，主要是临门一脚的问题，这类低迷通常会自己回来。','Chance quality held up (xG at '+pc(F.xgR)+' of usual), but he scored '+f1(-F.gMinusXg)+' fewer than the '+f1(F.xg)+' expected in the last '+r.form.n+'. He still gets chances; finishing slumps like this usually correct themselves.'));\n  else if(r.cause==='finishing')why.push(L('射门没少，但进球转化率掉了。机会还在，主要是把握率下降，这类低迷通常是暂时的。','Shots held up but conversion fell. He still gets chances; this is usually temporary.'));\n  if(r.cause==='chances')why.push(F.xgR!=null?L('拿到的机会质量下降了（xG 只有平时的 '+pc(F.xgR)+'），更像是战术或球队给不到好球，不完全是他自己的问题。','His chance quality fell (xG at '+pc(F.xgR)+' of usual): more about tactics and service than his own finishing.'):L('射门变少了，拿到的机会少了，更像是战术或球队的问题。','Fewer shots: fewer chances, which points to tactics or the team.'));\n  if(r.cause==='involvement')why.push(L('机会质量和把握都还行，主要是参与进攻的次数（传球、创造机会）少了。','Chance quality and finishing are fine; he is simply less involved (passes, chances created).'));\n  if(r.cause==='team')why.push(L('这个位置的表现很受球队整体影响，下面是他自己几项数据的变化。','This position depends a lot on the team; below is how his own numbers changed.'));\n  for(const c of r.changes||[])why.push(L(c.zh+' 每90分钟 '+f1(c.recent)+'，平时 '+f1(c.usual)+'（'+(c.ratio<1?'少了 '+pc(1-c.ratio):'多了 '+pc(c.ratio-1))+'）',c.en+' per 90: '+f1(c.recent)+' vs '+f1(c.usual)+' usually ('+(c.ratio<1?'-':'+')+pc(Math.abs(c.ratio-1))+')'));\n  if(r.form.n&&r.form.st<r.form.n)why.push(L('最近 '+r.form.n+' 场里有 '+(r.form.n-r.form.st)+' 场是替补登场。',(r.form.n-r.form.st)+' of the last '+r.form.n+' games were off the bench.'));\n  if(r.teamDown)why.push(L('球队最近5场场均 '+f1(r.team_recent.pts/r.team_recent.n)+' 分，赛季平均 '+f1(r.team_all.pts/r.team_all.n)+' 分，球队整体在下滑。','The team averages '+f1(r.team_recent.pts/r.team_recent.n)+' pts in the last 5 vs '+f1(r.team_all.pts/r.team_all.n)+' for the season: the whole team has dipped.'));\n  const lvItem=x=>x.pct?L(x.zh+' '+pc(x.v)+'（同位置平均 '+pc(x.norm)+'）',x.en+' '+pc(x.v)+' (position avg '+pc(x.norm)+')'):L(x.zh+' 每90分钟 '+f1(x.v)+'，是同位置平均的 '+f1(x.ratio)+' 倍',x.en+' '+f1(x.v)+' per 90, '+f1(x.ratio)+'× the position average');\n  const fw=[];\n  fw.push(L('出场时间占球队全部比赛的 '+pc(r.fit.minsShare),'Played '+pc(r.fit.minsShare)+' of the team\\'s minutes'));\n  if(r.fit.invShare!=null)fw.push(L('他在场时，参与了球队 '+pc(r.fit.invShare)+' 的进球','Involved in '+pc(r.fit.invShare)+' of team goals while playing'));\n  const W=r.fit.with,WO=r.fit.without;\n  if(W.n>=3&&WO.n>=3)fw.push(L('他首发时球队场均 '+f1(W.pts/W.n)+' 分、丢 '+f1(W.ga/W.n)+' 球；不首发时 '+f1(WO.pts/WO.n)+' 分、丢 '+f1(WO.ga/WO.n)+' 球（'+WO.n+' 场）','With him starting: '+f1(W.pts/W.n)+' pts and '+f1(W.ga/W.n)+' conceded per game; without: '+f1(WO.pts/WO.n)+' pts, '+f1(WO.ga/WO.n)+' conceded ('+WO.n+' games)'));\n  else if(W.n<3)fw.push(L('很少首发，主要是替补出场','Rarely starts; mostly comes off the bench'));\n  else fw.push(L('几乎场场首发，没法比较有他和没他的差别','Starts almost every game, so with/without can\\'t be compared'));\n  let cl=CV[r.career.state]||'';\n  if(r.age)cl=L(r.age+' 岁，'+G[r.grp]+'的巅峰一般在 '+r.window[0]+'–'+r.window[1]+' 岁。','Age '+r.age+'; '+G[r.grp].toLowerCase()+'s usually peak at '+r.window[0]+'–'+r.window[1]+'. ')+cl;\n  if(r.career.state==='pending'&&r.prog&&r.prog.total)cl+=L('（已补 '+pc(1-r.prog.left/r.prog.total)+'）',' ('+pc(1-r.prog.left/r.prog.total)+' done)');\n  let h='<h3>'+L('系统评分','System rating')+' <span>'+G[r.grp]+'</span></h3>';\n  h+='<div class=\"rverdict\" style=\"border-color:'+(fs==null?'#9ca3af':col(fs))+'\">'+V[r.verdict]+'</div>';\n  h+='<div style=\"padding:4px 12px 8px\">'+row(L('近期状态','Form'),fs,fl)+row(L('能力水平','Level'),lv,ll)+row(L('球队适配','Team fit'),fit,fitl)+'<div class=\"rrow\"><div class=\"rname\">'+L('生涯阶段','Career')+'</div><div class=\"rtext\">'+cl+'</div></div></div>';\n  if(!r.detailed)h+='<div class=\"legend\">'+L('这名球员的抢断、传球、xG 等详细数据还在后台补充，补齐前评分主要依据进球和射门。','Detailed stats (tackles, passes, xG) for this player are still loading; until then the rating leans on goals and shots.')+'</div>';\n  if(why.length)h+='<div class=\"rsec\">'+(r.verdict==='dip'||r.verdict==='decline'?L('为什么','Why'):L('最近的变化','Recent changes'))+'</div><ul class=\"rlist\">'+why.map(x=>'<li>'+x+'</li>').join('')+'</ul>';\n  if(r.level.strengths.length||r.level.weak.length){\n    h+='<div class=\"rsec\">'+L('和同位置球员比','Vs players in his position')+'</div><ul class=\"rlist\">'+r.level.strengths.map(x=>'<li>💪 '+lvItem(x)+'</li>').join('')+r.level.weak.map(x=>'<li>⚠️ '+lvItem(x)+'</li>').join('')+'</ul>';\n  }\n  if(r.pctl)h+=pctlHTML(r);\n  h+='<div class=\"rsec\">'+L('适配度','Fit')+'</div><ul class=\"rlist\">'+fw.map(x=>'<li>'+x+'</li>').join('')+'</ul>';\n  h+='<div class=\"rsec\">'+L('最近 '+r.form.n+' 场 vs 平时（每90分钟）','Last '+r.form.n+' vs usual (per 90)')+'</div><div class=\"scroll\"><table><tr><th class=\"l\"></th><th>'+L('最近','Recent')+'</th><th>'+L('平时','Usual')+'</th><th>'+L('同位置平均','Position avg')+'</th></tr>'+\n    r.table.map(x=>'<tr><td class=\"l\">'+nm(x)+'</td><td>'+fv(x,x.recent)+'</td><td>'+fv(x,x.usual)+'</td><td class=\"muted\">'+(x.norm==null?'':fv(x,x.norm))+'</td></tr>').join('')+'</table></div>';\n  const S=r.career.seasons||[],gk=r.grp==='GK',def=r.grp==='DEF';\n  if(S.length){\n    h+='<div class=\"rsec\">'+L('分赛季','By season')+'</div><div class=\"scroll\"><table><tr><th class=\"l\">'+L('赛季','Season')+'</th><th>'+L('出场','Apps')+'</th><th>'+L('分钟','Mins')+'</th>'+(gk?'<th>'+L('扑救率','Save %')+'</th>':def?'<th>'+L('抢断+拦截/90','Tkl+Int/90')+'</th><th>'+L('成功传球/90','Acc. passes/90')+'</th>':'<th>'+L('进球','G')+'</th><th>'+L('助攻','A')+'</th><th>'+L('每90 G+A','G+A/90')+'</th>')+'</tr>'+\n      S.map(x=>'<tr><td class=\"l\">'+x.s+'/'+String((x.s+1)%100).padStart(2,'0')+'</td><td>'+x.n+'</td><td>'+x.mins+'</td>'+(gk?'<td>'+pc((x.sv+x.cc)?x.sv/(x.sv+x.cc):null)+'</td>':def?'<td>'+f1(x.tkint)+'</td><td>'+f1(x.pasa)+'</td>':'<td>'+x.g+'</td><td>'+x.a+'</td><td>'+f1(x.mins?(x.g+x.a)*90/x.mins:null)+'</td>')+'</tr>').join('')+'</table></div>';\n    if(r.career.state==='pending')h+='<div class=\"legend\">'+L('往期赛季（五大联赛）正在后台补充，补齐后这里会自动更新。24/25 赛季只有进球射门数据。','Past top-5 league seasons are loading in the background. 2024/25 only has goals and shots.')+'</div>';\n  }\n  h+='<div class=\"legend\">'+L('根据 ESPN 的比赛数据自动估算，「同位置平均」指本赛季五大联赛和欧战里同位置球员的平均水平，仅供参考。','Estimated from ESPN match data. “Position avg” is the average for players in the same position this season. Treat it as a guide.')+'</div>';\n  return h;\n}\nasync function vCompare(q){\n  navOn('');setHead(L('球员对比','Compare players'),true);\n  const a=q.get('a'),b=q.get('b');const f=rangeFilters(q);\n  app.innerHTML='<div class=\"card\">'+f.html+'</div><div class=\"loading\">'+T('加载中')+'…</div>';bindFilters('#/cmp',q);\n  if(!/^\\d+$/.test(a||'')||!/^\\d+$/.test(b||'')){app.querySelector('.loading').outerHTML='<div class=\"card\"><div class=\"empty\">'+L('先在球员页点「加入对比」','Tap “Add to compare” on a player page first')+'</div></div>';return}\n  try{\n    const rng='?from='+encodeURIComponent(parseYmd(f.from).toISOString())+'&to='+encodeURIComponent(addDays(parseYmd(f.to),1).toISOString());\n    const [ra,rb]=await Promise.all([api('/api/player/'+a+rng),api('/api/player/'+b+rng)]);\n    const sum=r=>{const ms=r.matches,t={apps:ms.length,starts:0,mins:0,goals:0,assists:0,shots:0,sot:0,yc:0,rc:0,saves:0,conc:0};ms.forEach(m=>{for(const k in t)if(k!=='apps')t[k]+=m[k==='starts'?'starter':k]||0});\n      const m0=ms[0]||{};t.name=m0.name||'';t.team=m0.tname||'';t.team_id=m0.team_id;t.pos=m0.pos||'';t.ga=t.goals+t.assists;\n      const p9=v=>t.mins?v*90/t.mins:0;t.g90=p9(t.goals);t.a90=p9(t.assists);t.ga90=p9(t.ga);t.s90=p9(t.shots);t.acc=t.shots?t.sot/t.shots*100:0;t.sv90=p9(t.saves);t.c90=p9(t.conc);return t};\n    const A=sum(ra),B=sum(rb);\n    if(!A.apps||!B.apps){app.querySelector('.loading').outerHTML='<div class=\"card\"><div class=\"empty\">'+L('有球员在这个时间段内没有出场记录','One of the players has no appearances in this period')+'</div></div>';return}\n    const gk=/^G/.test(A.pos)&&/^G/.test(B.pos);\n    const rows=[['apps',T('出场'),0],['starts',T('首发'),0],['mins',T('分钟'),0],['goals',T('进球'),0],['assists',T('助攻'),0],['ga',T('进球+助攻'),0],['g90',L('每90分钟进球','Goals / 90'),2],['a90',L('每90分钟助攻','Assists / 90'),2],['ga90',L('每90分钟进球+助攻','G+A / 90'),2],['shots',T('射门'),0],['s90',L('每90分钟射门','Shots / 90'),2],['acc',L('射正率 %','Shot accuracy %'),0]]\n      .concat(gk?[['saves',T('扑救'),0],['sv90',L('每90分钟扑救','Saves / 90'),2],['conc',T('失球'),0,1],['c90',L('每90分钟失球','Conceded / 90'),2,1]]:[])\n      .concat([['yc',T('黄牌'),0,1],['rc',T('红牌'),0,1]]);\n    const cell=(v,o,d,low,side)=>{const win=low?v<o:v>o;return '<td class=\"v'+(side?' l':'')+(win?' win':'')+'\">'+(+v).toFixed(d)+'</td>'};\n    const head=t=>'<a href=\"#/p/'+(t===A?a:b)+'\">'+esc(t.name)+'<div class=\"muted\" style=\"font-weight:400;font-size:12px\">'+esc(TN(t.team))+' · '+esc(t.pos)+'</div></a>';\n    let h='<div class=\"card\"><div class=\"cmp-h\">'+head(A)+'<span class=\"vs\">vs</span>'+head(B)+'</div><table class=\"cmp\">'+rows.map(([k,lab,d,low])=>'<tr>'+cell(A[k],B[k],d,low,1)+'<td class=\"k\">'+lab+'</td>'+cell(B[k],A[k],d,low,0)+'</tr>').join('')+'</table></div>';\n    h+='<div class=\"muted\" style=\"padding:0 4px 10px\">'+L('数据只统计本站收录的五大联赛和欧战比赛。','Only matches in the top 5 leagues and UEFA cups are counted.')+'</div>';\n    app.querySelector('.loading').outerHTML=h;\n  }catch(e){err(e)}\n}\n// ---------- v20: per-match ratings ----------\nconst rcol=v=>v>=8?'#15803d':v>=7?'#16a34a':v>=6.5?'#65a30d':v>=6?'#ca8a04':'#dc2626';\nconst rbadge=v=>v==null?'':'<span class=\"rt\" style=\"background:'+rcol(v)+'\">'+(+v).toFixed(1)+'</span>';\nconst RATE_NOTE=()=>L('单场评分按本场数据计算：进球、助攻、xG/xA、创造机会、过人、传球、抢断拦截、解围封堵、对抗争顶、扑救，加上球队赛果和零封；红黄牌和失误扣分。6.0 为及格线，首发球员平均约 6.8，出场不到 10 分钟不评分。没有详细数据的比赛只按进球、助攻、射门等基础数据估算，分数会更集中。','Match ratings use this game only: goals, assists, xG/xA, chances created, dribbles, passing, tackles and interceptions, clearances and blocks, duels, saves, plus the result and clean sheets; cards and losses of possession cost points. 6.0 is a pass mark and starters average about 6.8. Under 10 minutes is not rated. Without detailed stats only goals, assists and shots count, so ratings sit closer together.');\nfunction motmHTML(m,d){\n  const R=m.ratings;if(!R||!R.motm)return '';\n  let p=null,team=null;for(const side of ['home','away']){const TM=d.teams[side];const x=TM&&TM.players.find(y=>y.id===R.motm);if(x){p=x;team=TM}}\n  if(!p)return '';\n  const all=[];for(const side of ['home','away']){const TM=d.teams[side];if(TM)for(const x of TM.players)if(R.r[x.id]!=null)all.push([R.r[x.id],x,TM])}\n  all.sort((a,b)=>b[0]-a[0]);\n  return '<div class=\"card\"><h3>'+L('全场最佳','Player of the match')+' <span>'+(R.full?L('按详细数据','detailed stats'):L('仅基础数据','basic stats only'))+'</span></h3><a class=\"pl\" href=\"#/p/'+p.id+'\"><span class=\"no\">⭐</span><span class=\"nm\"><b>'+esc(p.name)+'</b> <span class=\"muted\">'+esc(TN(team.name))+'</span></span><span class=\"ps\">'+rbadge(R.r[p.id])+'</span></a>'+\n    '<div class=\"legend\">'+L('本场评分前五：','Top five: ')+all.slice(0,5).map(([v,x])=>esc(x.short||x.name)+' '+v.toFixed(1)).join(' · ')+'</div></div>';\n}\n// ---------- v20: xG timeline ----------\nfunction xgHTML(m,X){\n  if(!X||!X.pts||!X.pts.length)return '<div class=\"card\"><div class=\"empty\">'+L('这场比赛没有逐脚射门数据','No shot-by-shot data for this match')+'</div></div>';\n  const P=X.pts,maxM=Math.max(90,...P.map(p=>p[0]+1)),cum=[[0],[0]];\n  const steps=[[[0,0]],[[0,0]]];\n  for(const p of P){if(p[3]&16)continue;const s=steps[p[1]];const prev=s[s.length-1][1];s.push([p[0],prev]);s.push([p[0],+(prev+p[2]).toFixed(3)])}\n  for(const s of steps)s.push([maxM,s[s.length-1][1]]);\n  const top=Math.max(0.5,X.tot[0],X.tot[1])*1.12;\n  const x=v=>34+300*v/maxM,y=v=>150-128*v/top,col=['var(--acc)','var(--lose)'];\n  let svg='<svg viewBox=\"0 0 350 180\" style=\"width:100%;height:190px;color:var(--sub)\" role=\"img\" aria-label=\"'+L('累计 xG 走势','Cumulative xG')+'\"><g font-size=\"10\" fill=\"currentColor\">';\n  for(const t of [0,15,30,45,60,75,90])if(t<=maxM)svg+='<text x=\"'+x(t)+'\" y=\"166\" text-anchor=\"middle\">'+t+'\\'</text>';\n  svg+='<path d=\"M'+x(45)+' 18 V150\" stroke=\"currentColor\" stroke-dasharray=\"3 3\" fill=\"none\" opacity=\".5\"/><path d=\"M34 150 H334\" stroke=\"currentColor\" fill=\"none\" opacity=\".4\"/>';\n  for(const v of [0,top/2,top])svg+='<text x=\"30\" y=\"'+(y(v)+3)+'\" text-anchor=\"end\">'+v.toFixed(1)+'</text>';\n  steps.forEach((s,j)=>{svg+='<polyline fill=\"none\" stroke=\"'+col[j]+'\" stroke-width=\"2.2\" points=\"'+s.map(([a,b])=>x(a).toFixed(1)+','+y(b).toFixed(1)).join(' ')+'\"/>'});\n  // goals: on the scoring side's line; own goals as a hollow marker\n  const at=(side,min)=>{const s=steps[side];let v=0;for(const [a,b] of s)if(a<=min)v=b;return v};\n  for(const p of P)if(p[3]&1){const side=p[1];svg+='<circle cx=\"'+x(p[0]).toFixed(1)+'\" cy=\"'+y(at(side,p[0])).toFixed(1)+'\" r=\"5\" fill=\"'+(p[3]&16?'var(--card)':col[side])+'\" stroke=\"'+col[side]+'\" stroke-width=\"2\"><title>'+esc(p[0]+'\\' '+(p[4]||'')+(p[3]&16?' '+L('乌龙','OG'):''))+'</title></circle>'}\n  svg+='</g></svg>';\n  const w=X.wdl,pc=v=>Math.round(v*100)+'%';\n  const act=m.home_score>m.away_score?0:m.home_score===m.away_score?1:2,best=w.indexOf(Math.max(...w));\n  const verdict=act===best?L('比分和场面相符。','The score matched the chances.'):L('比分和场面不符：按机会质量最可能的结果是'+[TN(m.home_name)+'赢','平局',TN(m.away_name)+'赢'][best]+'。','The score went against the chances: the likeliest result on chance quality was '+[TN(m.home_name)+' win','a draw',TN(m.away_name)+' win'][best]+'.');\n  let h='<div class=\"card\"><h3>'+L('xG 走势','xG timeline')+' <span>'+L('累计预期进球','cumulative expected goals')+'</span></h3><div class=\"legend\"><b style=\"color:var(--acc)\">━━</b> '+esc(TN(m.home_name))+' <b>'+X.tot[0].toFixed(2)+'</b>　<b style=\"color:var(--lose)\">━━</b> '+esc(TN(m.away_name))+' <b>'+X.tot[1].toFixed(2)+'</b>　● '+L('进球','goal')+'</div>'+svg+\n    '<div class=\"pv-prob\" style=\"padding:0 12px\"><div class=\"nm\"><span>'+esc(TN(m.home_name))+' '+L('胜','win')+'</span><span>'+L('平','Draw')+'</span><span>'+esc(TN(m.away_name))+' '+L('胜','win')+'</span></div>'+probBar(w[0],w[1],w[2])+'</div>'+\n    '<div class=\"legend\">'+L('按两队每脚射门的质量，这场比赛重踢很多次的胜平负比例：','If the same chances were replayed many times: ')+esc(TN(m.home_name))+' '+pc(w[0])+' · '+L('平','draw')+' '+pc(w[1])+' · '+esc(TN(m.away_name))+' '+pc(w[2])+L('。','. ')+verdict+'</div></div>';\n  // shot map: home attacks to the right, away to the left\n  const sx=(p)=>p[1]===0?p[5]:100-p[5],sy=(p)=>p[1]===0?p[6]:100-p[6];\n  let map='<svg viewBox=\"0 0 350 230\" style=\"width:100%;max-width:420px;display:block;margin:0 auto\" role=\"img\" aria-label=\"'+L('射门位置','Shot map')+'\"><rect x=\"5\" y=\"5\" width=\"340\" height=\"220\" rx=\"4\" fill=\"#2f7a4f\" opacity=\".12\" stroke=\"currentColor\" stroke-opacity=\".3\"/>';\n  const PX=v=>5+3.4*v,PY=v=>5+2.2*v;\n  map+='<path d=\"M175 5V225M5 '+PY(20.4)+'H'+PX(15.7)+'V'+PY(79.6)+'H5M345 '+PY(20.4)+'H'+PX(84.3)+'V'+PY(79.6)+'H345\" fill=\"none\" stroke=\"currentColor\" stroke-opacity=\".35\"/><circle cx=\"175\" cy=\"115\" r=\"30\" fill=\"none\" stroke=\"currentColor\" stroke-opacity=\".35\"/>';\n  for(const p of P){if(p[5]==null||p[6]==null||(p[3]&16))continue;const r=3+Math.sqrt(p[2])*12;map+='<circle cx=\"'+PX(sx(p)).toFixed(1)+'\" cy=\"'+PY(sy(p)).toFixed(1)+'\" r=\"'+r.toFixed(1)+'\" fill=\"'+(p[3]&1?col[p[1]]:'transparent')+'\" fill-opacity=\"'+(p[3]&1?'.9':'0')+'\" stroke=\"'+col[p[1]]+'\" stroke-width=\"1.5\"><title>'+esc(p[0]+'\\' '+(p[4]||'')+' xG '+p[2].toFixed(2))+'</title></circle>'}\n  map+='</svg>';\n  h+='<div class=\"card\"><h3>'+L('射门位置','Shot map')+' <span>'+esc(TN(m.home_name))+' → · ← '+esc(TN(m.away_name))+'</span></h3>'+map+'<div class=\"legend\">'+L('圆越大机会越好，实心为进球。','Bigger circle = better chance; filled = goal.')+'</div></div>';\n  const kind=f=>f&16?L('乌龙','Own goal'):f&4?L('点球','Penalty'):(f&2?L('头球','Header'):L('射门','Shot'))+(f&8?L('·定位球',' · set piece'):'');\n  const res=f=>f&1?'<b>'+L('进球','Goal')+'</b>':f&128?L('中框','Woodwork'):f&32?L('被扑','Saved'):f&64?L('被封堵','Blocked'):L('偏出','Off target');\n  h+='<div class=\"card\"><h3>'+L('每脚射门','Every shot')+' <span>'+P.length+'</span></h3><div class=\"scroll\"><table><tr><th>'+L('分钟','Min')+'</th><th class=\"l\">'+T('球队')+'</th><th class=\"l\">'+T('球员')+'</th><th class=\"l\">'+L('类型','Type')+'</th><th class=\"l\">'+L('结果','Result')+'</th><th>xG</th></tr>'+\n    P.map(p=>'<tr><td>'+p[0]+'\\'</td><td class=\"l\">'+logo(p[1]?m.away_id:m.home_id)+'</td><td class=\"l\">'+esc(p[4]||'')+'</td><td class=\"l\">'+kind(p[3])+'</td><td class=\"l\">'+res(p[3])+'</td><td>'+(p[3]&16?'–':p[2].toFixed(2))+'</td></tr>').join('')+'</table></div>'+\n    '<div class=\"legend\">'+L('每脚射门的 xG 按射门位置（距离、角度、是否头球）估算，点球按 0.76；','Each shot\\'s xG comes from its location (distance, angle, header or not); penalties count 0.76. ')+\n    (X.scaled[0]||X.scaled[1]?L('再按比例缩放，让每队总和等于 ESPN 的全场 xG（'+(X.espn[0]!=null?X.espn[0].toFixed(2):'–')+' / '+(X.espn[1]!=null?X.espn[1].toFixed(2):'–')+'）。','Shots are then scaled so each side adds up to ESPN\\'s match xG ('+(X.espn[0]!=null?X.espn[0].toFixed(2):'–')+' / '+(X.espn[1]!=null?X.espn[1].toFixed(2):'–')+').'):L('这场还没有 ESPN 全场 xG，数值是本站模型的估算。','ESPN has no match xG for this game yet, so these are our own estimates.'))+'</div></div>';\n  return h;\n}\n// ---------- v20: rating curve on the player page ----------\nfunction rcurveHTML(ms){\n  const rs=ms.filter(m=>m.r!=null).slice().reverse();\n  if(rs.length<2)return '';\n  const n=rs.length,avg=rs.reduce((a,m)=>a+m.r,0)/n,last5=rs.slice(-5),l5=last5.reduce((a,m)=>a+m.r,0)/last5.length;\n  const lo=Math.min(5,...rs.map(m=>m.r))-0.2,hi=Math.max(8,...rs.map(m=>m.r))+0.2;\n  const x=i=>30+300*i/Math.max(1,n-1),y=v=>130-110*(v-lo)/(hi-lo);\n  let svg='<svg viewBox=\"0 0 350 155\" style=\"width:100%;height:170px;color:var(--sub)\" role=\"img\" aria-label=\"'+L('单场评分走势','Match rating trend')+'\"><g font-size=\"10\" fill=\"currentColor\">';\n  for(const v of [6,7,8])if(v>lo&&v<hi)svg+='<path d=\"M30 '+y(v)+' H330\" stroke=\"currentColor\" stroke-opacity=\".2\" fill=\"none\"/><text x=\"26\" y=\"'+(y(v)+3)+'\" text-anchor=\"end\">'+v+'</text>';\n  svg+='<path d=\"M30 '+y(avg).toFixed(1)+' H330\" stroke=\"var(--acc)\" stroke-dasharray=\"4 3\" fill=\"none\"/>';\n  svg+='<polyline fill=\"none\" stroke=\"var(--ink)\" stroke-opacity=\".55\" stroke-width=\"1.5\" points=\"'+rs.map((m,i)=>x(i).toFixed(1)+','+y(m.r).toFixed(1)).join(' ')+'\"/>';\n  rs.forEach((m,i)=>{const home=m.team_id===m.home_id;svg+='<a href=\"#/m/'+m.match_id+'\"><circle cx=\"'+x(i).toFixed(1)+'\" cy=\"'+y(m.r).toFixed(1)+'\" r=\"4\" fill=\"'+rcol(m.r)+'\"><title>'+esc(md(m.kickoff)+' '+L('对 ','vs ')+TN(home?m.away_name:m.home_name)+' '+m.r.toFixed(1))+'</title></circle></a>'});\n  const ix=[0,Math.round((n-1)/2),n-1];for(const i of new Set(ix))svg+='<text x=\"'+x(i)+'\" y=\"148\" text-anchor=\"middle\">'+md(rs[i].kickoff)+'</text>';\n  svg+='</g></svg>';\n  const best=rs.reduce((a,m)=>m.r>a.r?m:a,rs[0]);const bh=best.team_id===best.home_id;\n  return '<div class=\"card\"><h3>'+L('单场评分','Match ratings')+' <span>'+L('平均 ','avg ')+avg.toFixed(2)+' · '+L('近 '+last5.length+' 场 ','last '+last5.length+' ')+l5.toFixed(2)+'</span></h3>'+svg+\n    '<div class=\"legend\">'+L('最佳一场：','Best: ')+'<a href=\"#/m/'+best.match_id+'\">'+md(best.kickoff)+' '+L('对 ','vs ')+esc(TN(bh?best.away_name:best.home_name))+' '+best.r.toFixed(1)+'</a>'+L('。','. ')+L('虚线是这段时间的平均分。','The dashed line is the average for this period.')+' '+RATE_NOTE()+'</div></div>';\n}\n// ---------- v20: similar players ----------\nasync function loadSimilar(id,q){\n  const box=$('#similar');if(!box)return;\n  const scope=['all','top5','league','other'].includes(q.get('sim'))?q.get('sim'):'all';\n  try{const r=await api('/api/similar/'+id+'?scope='+scope,300e3);if($('#similar')===box)box.innerHTML=similarHTML(r,id,q,scope)}\n  catch(e){box.innerHTML='<h3>'+L('风格相似的球员','Similar players')+'</h3><div class=\"empty\">'+L('暂时无法加载','Could not load')+'</div>'}\n}\nfunction similarHTML(r,id,q,scope){\n  const title='<h3>'+L('风格相似的球员','Similar players')+'</h3>';\n  if(r.error)return title+'<div class=\"empty\">'+L('本赛季出场不满 '+r.min+' 分钟，暂不比较','Needs '+r.min+'+ minutes this season')+'</div>';\n  const G={FWD:L('前锋','forwards'),MID:L('中场','midfielders'),DEF:L('后卫','defenders'),GK:L('门将','goalkeepers')};\n  const base='#/p/'+id,opts=[['all',L('全部','All')],['top5',L('五大联赛','Top 5 leagues')],['league',L('同联赛','Same league')],['other',L('其他球队','Other clubs')]];\n  const keyName=k=>{const x=r.keys.find(y=>y.k===k);return x?L(x.zh.replace(/（.*）/,''),x.en.replace(/ \\(.*\\)/,'')):k};\n  const tabs='<div class=\"tabs\">'+opts.map(([k,nm])=>'<a class=\"'+(k===scope?'on':'')+'\" href=\"'+esc(powerLink(base,q,'sim',k==='all'?null:k))+'\">'+nm+'</a>').join('')+'</div>';\n  const rows=r.list.map(p=>'<div class=\"rrow\"><div class=\"rname\" style=\"flex:1.6\"><a href=\"#/p/'+p.id+'\"><b>'+esc(p.name)+'</b></a><br><span class=\"muted\">'+esc(TN(p.tname||''))+(LZ[p.league]?' · '+LZ[p.league]:'')+'</span></div><div class=\"rbar\"><i style=\"width:'+Math.max(2,p.sim)+'%;background:'+(p.sim>=85?'#16a34a':p.sim>=75?'#65a30d':'#ca8a04')+'\"></i></div><div class=\"rval\"><b>'+p.sim+'</b><br><a class=\"muted\" href=\"#/cmp?a='+id+'&b='+p.id+'\">'+L('对比 ›','Compare ›')+'</a></div></div>'+\n    (p.worst?'<div class=\"legend\" style=\"margin-top:-6px\">'+L('差别最大：','Biggest difference: ')+keyName(p.worst[0])+' '+(p.worst[1]>0?L('高 ','+'):L('低 ','−'))+Math.abs(p.worst[1])+L(' 个百分位',' pct pts')+'</div>':'')).join('');\n  return title+tabs+(rows||'<div class=\"empty\">'+L('这个范围里没有可比较的球员','No comparable players in this group')+'</div>')+\n    '<div class=\"legend\">'+L('在本赛季出场满 450 分钟的 '+r.pool+' 名'+G[r.grp]+'里，按雷达图上各项百分位的差距找最接近的 5 人。相似度 = 100 − 各项百分位差的均方根，100 表示每项都一样。只比风格和产出，不考虑年龄、身价和对手强度。','Among the '+r.pool+' '+G[r.grp]+' with 450+ minutes this season, the five whose radar percentiles are closest. Similarity = 100 minus the root-mean-square gap in percentiles; 100 means identical on every metric. Style and output only; age, fee and opposition are not considered.')+'</div>';\n}\n// ---------- v20: team style ----------\nconst STYLE_M=[\n  ['poss',L('控球率','Possession'),v=>v.toFixed(1)+'%',0],\n  ['pacc',L('传球成功率','Pass accuracy'),v=>v.toFixed(1)+'%',0],\n  ['pas',L('场均传球','Passes / game'),v=>String(Math.round(v)),0],\n  ['ppda',L('压迫强度','Pressing'),v=>v.toFixed(1),1],\n  ['lbp',L('长传占比','Long-ball share'),v=>v.toFixed(1)+'%',0],\n  ['crs',L('场均传中','Crosses / game'),v=>v.toFixed(1),0],\n  ['sh',L('场均射门','Shots / game'),v=>v.toFixed(1),0],\n  ['xgsh',L('射门质量（每脚 xG）','Shot quality (xG / shot)'),v=>v.toFixed(3),0],\n  ['box',L('禁区内射门占比','Shots inside the box'),v=>v.toFixed(1)+'%',0],\n  ['dist',L('平均射门距离','Average shot distance'),v=>v.toFixed(1)+L(' 米',' m'),1],\n  ['spShare',L('定位球+点球进球占比','Set-piece + penalty goals'),v=>v.toFixed(0)+'%',0],\n  ['osh',L('场均被射门','Shots conceded / game'),v=>v.toFixed(1),1],\n  ['xgash',L('对手射门质量','Opponent xG / shot'),v=>v.toFixed(3),1],\n];\nfunction styleRanks(S){const R={};for(const [k,,,low] of STYLE_M){const vals=S.teams.filter(t=>t[k]!=null).map(t=>t[k]);R[k]={};for(const t of S.teams){if(t[k]==null)continue;const better=vals.filter(v=>low?v<t[k]:v>t[k]).length,eq=vals.filter(v=>v===t[k]).length;R[k][t.id]={rank:better+1,n:vals.length,p:vals.length>1?Math.round(100*(vals.length-better-(eq+1)/2)/(vals.length-1)):50}}}return R}\nfunction styleTags(t,R){const tags=[];const p=k=>R[k]&&R[k][t.id]?R[k][t.id].p:null;const hi=k=>p(k)!=null&&p(k)>=75,lo=k=>p(k)!=null&&p(k)<=25;\n  if(hi('poss'))tags.push(L('控球型','Possession side'));if(lo('poss'))tags.push(L('让出球权','Cedes possession'));\n  if(hi('ppda'))tags.push(L('积极压迫','Aggressive press'));if(lo('ppda'))tags.push(L('收缩防守','Sits deep'));\n  if(hi('lbp'))tags.push(L('长传直接','Direct, long balls'));if(hi('crs'))tags.push(L('边路传中多','Lots of crosses'));\n  if(hi('xgsh'))tags.push(L('机会质量高','High-quality chances'));if(lo('box'))tags.push(L('远射偏多','Shoots from range'));\n  if(hi('spShare')&&t.goals>=5)tags.push(L('依赖定位球','Set-piece reliant'));if(hi('osh'))tags.push(L('很少被射门','Limits opponent shots'));\n  if(lo('xgash'))tags.push(L('防守漏大机会','Concedes big chances'));return tags}\nfunction styleHTML(S,id){\n  const t=S.teams.find(x=>x.id===id),title='<h3>'+L('球队风格','Team style')+' <span>'+L('只算联赛','league only')+'</span></h3>';\n  if(!t||!t.ns)return '<div class=\"card\">'+title+'<div class=\"empty\">'+L('技术统计还在补充中，稍后再来看看','Match stats are still being filled in; check back later')+'</div></div>';\n  const R=styleRanks(S),avg=k=>{const v=S.teams.filter(x=>x[k]!=null).map(x=>x[k]);return v.length?v.reduce((a,b)=>a+b,0)/v.length:null};\n  const col=()=>'var(--acc)';\n  const tags=styleTags(t,R);\n  const rows=STYLE_M.filter(([k])=>t[k]!=null&&R[k][id]).map(([k,nm,fmt,low])=>{const r=R[k][id],a=avg(k);return '<div class=\"rrow\"><div class=\"rname\">'+nm+'</div><div class=\"rbar\"><i style=\"width:'+Math.max(2,r.p)+'%;background:'+col(r.p)+'\"></i></div><div class=\"rval\"><b>'+fmt(t[k])+'</b> <span class=\"muted\">'+L('第 '+r.rank+'/'+r.n,'#'+r.rank+'/'+r.n)+'</span><br><span class=\"muted\">'+L('联赛均值 ','avg ')+(a==null?'–':fmt(a))+'</span></div></div>'}).join('');\n  return '<div class=\"card\">'+title+(tags.length?'<div style=\"padding:4px 12px\">'+tags.map(x=>'<span class=\"pill\" style=\"margin:2px\">'+x+'</span>').join('')+'</div>':'')+'<div style=\"padding:0 12px 6px\">'+rows+'</div>'+\n    '<div class=\"legend\">'+L('条越长表示在联赛里越靠前（「压迫强度」「平均射门距离」「被射门」「对手射门质量」是越低越靠前）。压迫强度 = 对手传球数 ÷ 我方抢断、拦截和犯规数，相当于全场版 PPDA，越低说明逼抢越积极。定位球包括角球、任意球和界外球之后的进攻；进球 '+t.goals+' 个，其中定位球 '+t.spg+'、点球 '+t.peng+'。','Longer bars rank higher in the league (for pressing, shot distance, shots conceded and opponent xG per shot, lower ranks higher). Pressing = opponent passes ÷ our tackles, interceptions and fouls, a whole-pitch PPDA; lower means a more aggressive press. Set pieces cover attacks after corners, free kicks and throw-ins; of '+t.goals+' goals, '+t.spg+' came from set pieces and '+t.peng+' from penalties.')+\n    '<br>'+L('基于 '+t.ns+' 场有技术统计的联赛比赛'+(t.ns<t.n?'（共 '+t.n+' 场，其余的正在补）':'')+'；射门质量只算有 xG 的 '+t.nx+' 场。','Based on '+t.ns+' league matches with stats'+(t.ns<t.n?' (of '+t.n+'; the rest are being filled in)':'')+'; shot quality uses the '+t.nx+' matches with xG.')+'</div></div>';\n}\n// ---------- v20: UEFA league-phase + knockout simulation ----------\nfunction cupSim(D,N){\n  const ids=D.teams.map(t=>t.id),n=ids.length,ix={};ids.forEach((id,i)=>ix[id]=i);\n  let s=24680;const rnd=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296};\n  const pois=l=>{let k=0,p=Math.exp(-l),c=p;const u=rnd();while(u>c&&k<15){k++;p*=l/k;c+=p}return k};\n  const att=ids.map(id=>(D.str[id]||[1,1])[0]),def=ids.map(id=>(D.str[id]||[1,1])[1]);\n  const lam=(h,a,home)=>(home?D.H:(D.H+D.A)/2)*att[h]*def[a],lamA=(h,a)=>D.A*att[a]*def[h];\n  const B={};for(const k of ['p','gf','ga','agf','w','aw','pts'])B[k]=Float64Array.from(D.teams.map(t=>t[k]));\n  const F=D.left.map(f=>[ix[f[1]],ix[f[2]],f[3],f[4]]).filter(f=>f[0]!=null&&f[1]!=null);\n  const C={pts:new Float64Array(n),top8:new Float64Array(n),po:new Float64Array(n),out:new Float64Array(n),r16:new Float64Array(n),qf:new Float64Array(n),sf:new Float64Array(n),fin:new Float64Array(n),win:new Float64Array(n),rank:new Float64Array(n)};\n  const pts=new Float64Array(n),gd=new Float64Array(n),gf=new Float64Array(n),agf=new Float64Array(n),w=new Float64Array(n),aw=new Float64Array(n),tie=new Float64Array(n);\n  const ko=n>=24&&!D.ko;\n  const two=(a,b)=>{// b hosts the second leg (higher seed); returns winner\n    let ga=pois(lam(a,b,1)),gb=pois(lamA(a,b));gb+=pois(lam(b,a,1));ga+=pois(lamA(b,a));\n    if(ga===gb){ga+=pois(lamA(b,a)/3);gb+=pois(lam(b,a,1)/3)}\n    return ga>gb?a:gb>ga?b:(rnd()<0.5?a:b)};\n  const one=(a,b)=>{const ga=pois((D.H+D.A)/2*att[a]*def[b]),gb=pois((D.H+D.A)/2*att[b]*def[a]);return ga>gb?a:gb>ga?b:(rnd()<0.5?a:b)};\n  const shuf=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(rnd()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};\n  const ord=[...Array(n).keys()];\n  for(let it=0;it<N;it++){\n    for(let i=0;i<n;i++){pts[i]=B.pts[i];gd[i]=B.gf[i]-B.ga[i];gf[i]=B.gf[i];agf[i]=B.agf[i];w[i]=B.w[i];aw[i]=B.aw[i];tie[i]=rnd()}\n    for(const [h,a,lh,la] of F){const x=pois(lh),y=pois(la);gd[h]+=x-y;gd[a]+=y-x;gf[h]+=x;gf[a]+=y;agf[a]+=y;if(x>y){pts[h]+=3;w[h]++}else if(x<y){pts[a]+=3;w[a]++;aw[a]++}else{pts[h]++;pts[a]++}}\n    ord.sort((i,j)=>pts[j]-pts[i]||gd[j]-gd[i]||gf[j]-gf[i]||agf[j]-agf[i]||w[j]-w[i]||aw[j]-aw[i]||tie[j]-tie[i]);\n    ord.forEach((t,r)=>{C.pts[t]+=pts[t];C.rank[t]+=r+1;if(r<8)C.top8[t]++;else if(r<24)C.po[t]++;else C.out[t]++});\n    if(!ko)continue;\n    const S=r=>ord[r-1];\n    // knockout play-offs: 9/10 v 23/24, 11/12 v 21/22, 13/14 v 19/20, 15/16 v 17/18 (seeded side hosts the 2nd leg)\n    const pw=[];for(const [a,b] of [[9,23],[11,21],[13,19],[15,17]]){const hi=shuf([S(a),S(a+1)]),lo=shuf([S(b),S(b+1)]);pw.push([two(lo[0],hi[0]),two(lo[1],hi[1])])}\n    // round of 16: 1/2 meet the 15-18 winners, 3/4 the 13-14/19-20 winners, 5/6 the 11-12/21-22, 7/8 the 9-10/23-24\n    const r16=[];const tops=[[1,3],[3,2],[5,1],[7,0]];\n    for(const [a,g] of tops){const pr=shuf(pw[g].slice());r16.push([S(a),pr[0]],[S(a+1),pr[1]])}\n    const wv=r16.map(([top,o])=>{C.r16[top]++;C.r16[o]++;return two(o,top)});\n    // fixed bracket: (1,8)(4,5)(2,7)(3,6) by seed slot\n    const slot=[0,7,3,4,1,6,2,5].map(i=>wv[i]);\n    const qf=[two(slot[1],slot[0]),two(slot[3],slot[2]),two(slot[5],slot[4]),two(slot[7],slot[6])];\n    for(const x of slot)C.qf[x]++;\n    const sf=[two(qf[1],qf[0]),two(qf[3],qf[2])];for(const x of qf)C.sf[x]++;\n    for(const x of sf)C.fin[x]++;C.win[one(sf[0],sf[1])]++;\n  }\n  for(let i=0;i<n;i++)C.r16[i]+=0;\n  return {ko,rows:ids.map((id,i)=>({id,t:D.teams[i],pts:C.pts[i]/N,rank:C.rank[i]/N,top8:C.top8[i]/N,po:C.po[i]/N,out:C.out[i]/N,r16:C.r16[i]/N,qf:C.qf[i]/N,sf:C.sf[i]/N,fin:C.fin[i]/N,win:C.win[i]/N})).sort((a,b)=>a.rank-b.rank)};\n}\nfunction cupSimHTML(D,k){\n  if(!D.teams.length)return '<div class=\"card\"><div class=\"empty\">'+L('还没有联赛阶段的赛程','No league-phase fixtures yet')+'</div></div>';\n  const N=10000,R=cupSim(D,N);\n  const pc=x=>x===0?'<span class=\"muted\">–</span>':x<0.005?'<1%':x>0.995&&x<1?'>99%':Math.round(x*100)+'%';\n  const hl=(x,c)=>'<td style=\"'+(x>=0.5?'font-weight:700;color:'+c:'')+'\">'+pc(x)+'</td>';\n  const ko=R.ko;\n  let h='<div class=\"card\"><h3>'+L('出线模拟','Qualification odds')+' <span>'+(D.left.length?L('剩余 '+D.left.length+' 场模拟 1 万次',D.left.length+' fixtures left, 10,000 runs'):L('联赛阶段已结束','League phase finished'))+'</span></h3><div class=\"scroll\"><table><tr><th>#</th><th class=\"l\">'+T('球队')+'</th><th>'+L('现分','Pts')+'</th><th>'+L('预计积分','Avg pts')+'</th><th>'+L('前 8','Top 8')+'</th><th>'+L('附加赛','Play-off')+'</th><th>'+L('出局','Out')+'</th>'+(ko?'<th>'+L('16强','R16')+'</th><th>'+L('8强','QF')+'</th><th>'+L('4强','SF')+'</th><th>'+L('决赛','Final')+'</th><th>'+L('夺冠','Win')+'</th>':'')+'</tr>'+\n    R.rows.map((r,i)=>'<tr><td class=\"rk\">'+(i+1)+'</td><td class=\"tn\"><a href=\"#/t/'+r.id+'?league='+k+'\">'+logo(r.id)+'<span>'+esc(TN(r.t.name))+'</span></a></td><td>'+r.t.pts+'<span class=\"muted\">/'+r.t.p+'</span></td><td><b>'+r.pts.toFixed(1)+'</b></td>'+hl(r.top8,'#16a34a')+hl(r.po,'#ca8a04')+hl(r.out,'#dc2626')+(ko?hl(r.r16,'#16a34a')+hl(r.qf,'#16a34a')+hl(r.sf,'#16a34a')+hl(r.fin,'#16a34a')+hl(r.win,'#16a34a'):'')+'</tr>').join('')+'</table></div>';\n  h+='<div class=\"legend\">'+L('把联赛阶段剩下的比赛按两队实力随机踢 1 万遍：前 8 名直接进 16 强，第 9–24 名打淘汰赛附加赛，第 25 名以后出局。积分相同依次比净胜球、进球、客场进球、胜场、客场胜场。','The remaining league-phase games are played out 10,000 times from team strength: the top 8 go straight to the round of 16, 9th–24th enter the knockout play-offs, the rest are out. Ties are split by goal difference, goals, away goals, wins and away wins.')+\n    (ko?' '+L('淘汰赛按赛制的种子位置配对（附加赛 9/10 对 23/24、11/12 对 21/22…，16 强由前 8 名对附加赛胜者），对阵树为简化版，同档内随机；两回合总比分打平先加时再点球（点球五五开），决赛为中立场。','Knockouts follow the seeding (play-offs 9/10 v 23/24, 11/12 v 21/22…, then the top 8 meet the play-off winners); the bracket is simplified and draws within a seeding pair are random. Level aggregates go to extra time, then penalties at 50/50; the final is at a neutral venue.'):' '+L('淘汰赛已开始或已抽签，这里只显示联赛阶段的结果。','The knockouts have started or been drawn, so only league-phase odds are shown.'))+\n    '<br>'+L('实力只用欧战比赛估算：本赛季三项欧战共 '+D.fitN+' 场（含上赛季，按 0.4 权重），进球和 xG 各半，没有参考国内联赛，所以欧战场次少的球队会被拉向平均水平。','Strength uses UEFA games only: '+D.fitN+' matches across the three competitions (last season weighted 0.4), goals and xG half each, no domestic results, so sides with few European games are pulled toward average.')+'</div></div>';\n  return h;\n}\n// ---------- v20: prediction record page ----------\nfunction recAgg(ms){\n  const o={n:0,hit:0,bs:0,no:0,ohit:0,obs:0,mhitO:0,mbsO:0};\n  for(const m of ms){const out=m[5]>m[6]?0:m[5]===m[6]?1:2,p=m[7].map(x=>x/1000);\n    const b=p.reduce((a,v,k)=>a+(v-(k===out?1:0))**2,0);o.n++;o.bs+=b;if(p.indexOf(Math.max(...p))===out)o.hit++;\n    if(m[8]){const q=m[8],ob=q.reduce((a,v,k)=>a+(v-(k===out?1:0))**2,0);o.no++;o.obs+=ob;o.mbsO+=b;if(q.indexOf(Math.max(...q))===out)o.ohit++;if(p.indexOf(Math.max(...p))===out)o.mhitO++}}\n  return o}\nfunction weekKey(iso){const d=new Date(iso);d.setUTCHours(0,0,0,0);d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10)}\nasync function vRecord(q){\n  navOn('comps');setHead(L('预测战绩','Prediction record'),true);\n  app.innerHTML='<div class=\"loading\">'+T('加载中')+'…</div>';\n  try{\n    const D=await api('/api/record',300e3);\n    const lg=LZ[q.get('lg')]&&!CUP(q.get('lg'))?q.get('lg'):'all',src=q.get('src')==='live'?'live':'all';\n    const ms=D.matches.filter(m=>(lg==='all'||m[2]===lg)&&(src==='all'||m[9]===1));\n    const base='#/record';\n    const tabs='<div class=\"tabs\">'+[['all',L('五大联赛','All five')],...LG.filter(([k])=>!CUP(k))].map(([k,nm])=>'<a class=\"'+(k===lg?'on':'')+'\" href=\"'+esc(powerLink(base,q,'lg',k==='all'?null:k))+'\">'+nm+'</a>').join('')+'</div>'+\n      '<div class=\"tabs\">'+[['all',L('全部（含回测）','All (incl. backtest)')],['live',L('只看赛前实际保存的','Saved before kickoff only')]].map(([k,nm])=>'<a class=\"'+(k===src?'on':'')+'\" href=\"'+esc(powerLink(base,q,'src',k==='all'?null:k))+'\">'+nm+'</a>').join('')+'</div>';\n    if(!ms.length){app.innerHTML=tabs+'<div class=\"card\"><div class=\"empty\">'+L('还没有符合条件的已完赛比赛','No finished matches match these filters yet')+'</div></div>';return}\n    const A=recAgg(ms),pc=(a,b)=>b?(100*a/b).toFixed(1)+'%':'–',bs=(a,b)=>b?(a/b).toFixed(4):'–';\n    let h=tabs+'<div class=\"card\"><h3>'+L('总战绩','Overall')+' <span>'+ms.length+L(' 场',' matches')+'</span></h3><div class=\"scroll\"><table><tr><th class=\"l\"></th><th>'+T('比赛')+'</th><th>'+L('命中率','Hit rate')+'</th><th>'+L('Brier ↓','Brier ↓')+'</th></tr>'+\n      '<tr><td class=\"l\">'+L('本站模型 · 全部','Model · all')+'</td><td>'+A.n+'</td><td><b>'+pc(A.hit,A.n)+'</b></td><td><b>'+bs(A.bs,A.n)+'</b></td></tr>'+\n      '<tr><td class=\"l\">'+L('本站模型 · 有赔率的场次','Model · games with odds')+'</td><td>'+A.no+'</td><td>'+pc(A.mhitO,A.no)+'</td><td>'+bs(A.mbsO,A.no)+'</td></tr>'+\n      '<tr><td class=\"l\">'+L('博彩公司收盘赔率','Closing odds')+'</td><td>'+A.no+'</td><td>'+pc(A.ohit,A.no)+'</td><td>'+bs(A.obs,A.no)+'</td></tr></table></div>'+\n      (A.no?'<div class=\"legend\">'+(A.mbsO<=A.obs?L('同一批比赛上，模型的 Brier 分数比收盘赔率低（更好）'+((A.obs-A.mbsO)/A.no).toFixed(4)+'。','On the same games the model\\'s Brier score is lower (better) than closing odds by '+((A.obs-A.mbsO)/A.no).toFixed(4)+'.'):L('同一批比赛上，收盘赔率的 Brier 分数比模型低 '+((A.mbsO-A.obs)/A.no).toFixed(4)+'，赔率更准。这很正常：收盘赔率汇总了阵容、伤病和大量资金的信息。','On the same games closing odds beat the model by '+((A.mbsO-A.obs)/A.no).toFixed(4)+' Brier. That is normal: closing lines price in line-ups, injuries and a lot of money.'))+'</div>':'')+'</div>';\n    // cumulative Brier by week, model vs odds on the same games\n    const W=new Map();for(const m of ms){const k=weekKey(m[1]);if(!W.has(k))W.set(k,[]);W.get(k).push(m)}\n    const weeks=[...W.keys()].sort();let cm=0,co=0,cn=0,cmA=0,cnA=0,ch=0;const pts=[];\n    for(const k of weeks){const a=recAgg(W.get(k));cm+=a.mbsO;co+=a.obs;cn+=a.no;cmA+=a.bs;cnA+=a.n;ch+=a.hit;pts.push({k,a,m:cn?cm/cn:null,o:cn?co/cn:null,mA:cmA/cnA,h:ch/cnA})}\n    if(pts.length>=2){\n      const vals=pts.flatMap(p=>[p.m,p.o,p.mA]).filter(v=>v!=null),lo=Math.min(...vals)-0.01,hi=Math.max(...vals)+0.01,n=pts.length;\n      const x=i=>40+290*i/Math.max(1,n-1),y=v=>130-110*(v-lo)/(hi-lo);\n      let svg='<svg viewBox=\"0 0 350 160\" style=\"width:100%;height:175px;color:var(--sub)\" role=\"img\" aria-label=\"'+L('累计 Brier 分数','Cumulative Brier score')+'\"><g font-size=\"10\" fill=\"currentColor\">';\n      for(const v of [lo+0.01,(lo+hi)/2,hi-0.01])svg+='<text x=\"36\" y=\"'+(y(v)+3)+'\" text-anchor=\"end\">'+v.toFixed(3)+'</text><path d=\"M40 '+y(v)+' H330\" stroke=\"currentColor\" stroke-opacity=\".15\" fill=\"none\"/>';\n      const line=(key,c,dash)=>{const ps=pts.map((p,i)=>p[key]==null?null:x(i).toFixed(1)+','+y(p[key]).toFixed(1)).filter(Boolean);return ps.length?'<polyline fill=\"none\" stroke=\"'+c+'\" stroke-width=\"2\" '+(dash?'stroke-dasharray=\"4 3\" ':'')+'points=\"'+ps.join(' ')+'\"/>':''};\n      svg+=line('mA','var(--acc)',1)+line('m','var(--acc)')+line('o','var(--lose)');\n      for(const i of new Set([0,Math.round((n-1)/2),n-1]))svg+='<text x=\"'+x(i)+'\" y=\"152\" text-anchor=\"middle\">'+pts[i].k.slice(5).replace('-','/')+'</text>';\n      svg+='</g></svg>';\n      h+='<div class=\"card\"><h3>'+L('累计 Brier 分数','Cumulative Brier score')+' <span>'+L('越低越好','lower is better')+'</span></h3><div class=\"legend\"><b style=\"color:var(--acc)\">━━</b> '+L('模型（有赔率的场次）','Model (games with odds)')+'　<b style=\"color:var(--lose)\">━━</b> '+L('收盘赔率','Closing odds')+'　<b style=\"color:var(--acc)\">╍╍</b> '+L('模型（全部）','Model (all)')+'</div>'+svg+'</div>';\n    }\n    h+='<div class=\"card\"><h3>'+L('每周','By week')+'</h3><div class=\"scroll\"><table><tr><th class=\"l\">'+L('周（周一起）','Week of')+'</th><th>'+T('比赛')+'</th><th>'+L('模型命中','Model hit')+'</th><th>'+L('赔率命中','Odds hit')+'</th><th>'+L('模型 Brier','Model Brier')+'</th><th>'+L('赔率 Brier','Odds Brier')+'</th></tr>'+\n      pts.slice().reverse().map(p=>{const a=p.a;return '<tr><td class=\"l\">'+p.k+'</td><td>'+a.n+'</td><td>'+pc(a.hit,a.n)+'</td><td>'+pc(a.ohit,a.no)+'</td><td>'+bs(a.bs,a.n)+'</td><td>'+bs(a.obs,a.no)+'</td></tr>'}).join('')+'</table></div><div class=\"legend\">'+L('「赔率」两列只算有赔率的场次，所以场次可能比模型少。','The odds columns cover only games with odds, so they can cover fewer games.')+'</div></div>';\n    const recent=ms.slice(-30).reverse(),pct=v=>Math.round(v*100);\n    h+='<div class=\"card\"><h3>'+L('最近 30 场','Last 30 matches')+'</h3><div class=\"scroll\"><table><tr><th class=\"l\">'+T('日期')+'</th><th class=\"l\">'+T('比赛')+'</th><th>'+T('比分')+'</th><th>'+L('模型 胜/平/负','Model W/D/L')+'</th><th>'+L('赔率 胜/平/负','Odds W/D/L')+'</th></tr>'+\n      recent.map(m=>{const out=m[5]>m[6]?0:m[5]===m[6]?1:2,p=m[7].map(x=>x/1000),pick=p.indexOf(Math.max(...p));const fmt=a=>a.map((v,i)=>i===out?'<b>'+pct(v)+'</b>':pct(v)).join(' / ');\n        return '<tr><td class=\"l\"><a href=\"#/m/'+m[0]+'\">'+md(m[1])+'</a><br><span class=\"muted\">'+(LZ[m[2]]||'')+(m[9]?'':L(' · 回测',' · backtest'))+'</span></td><td class=\"l\">'+esc(TN(m[3]))+' – '+esc(TN(m[4]))+'</td><td>'+m[5]+'-'+m[6]+'</td><td>'+(pick===out?'✓ ':'')+fmt(p)+'</td><td>'+(m[8]?fmt(m[8]):'–')+'</td></tr>'}).join('')+'</table></div><div class=\"legend\">'+L('加粗的是实际赛果的概率；✓ 表示模型概率最高的赛果猜中了。','Bold is the probability given to what happened; ✓ means the model\\'s favourite outcome came true.')+'</div></div>';\n    h+='<div class=\"card\"><div class=\"legend\">'+L('模型概率：赛季开始保存前的比赛用逐轮回测（只用更早比赛日的结果），之后用开赛前实际保存的预测。赔率是 ESPN 提供的博彩公司（DraftKings）收盘胜平负赔率，去掉抽水后换算成概率。Brier 分数 = 三个赛果的（概率 − 是否发生）² 之和，0–2，越低越好。','Model probabilities: before recording began this season they come from walk-forward backtests using earlier matchdays only; after that, from forecasts saved before kickoff. Odds are the bookmaker (DraftKings) closing 1X2 prices via ESPN, with the margin removed. Brier = sum over the three outcomes of (probability − happened)², 0–2, lower is better.')+\n      (D.refreshed.done<D.refreshed.n?'<br>'+L('赔率正在补充：已处理 '+D.refreshed.done+' / '+D.refreshed.n+' 场联赛比赛。','Odds are still being filled in: '+D.refreshed.done+' / '+D.refreshed.n+' league matches done.'):'')+'</div></div>';\n    app.innerHTML=h;\n  }catch(e){err(e)}\n}\n// ---------- router ----------\nfunction route(){\n  const raw=location.hash.slice(1)||'/';const[path,qs]=raw.split('?');const q=new URLSearchParams(qs||'');const p=path.split('/').filter(Boolean);\n  window.scrollTo(0,0);\n  if(!p.length)return vHome();\n  if(p[0]==='d')return vHome(p[1]);\n  if(p[0]==='comps')return vComps();\n  if(p[0]==='l'&&LZ[p[1]])return vLeague(p[1],p[2]||'table',q);\n  if(p[0]==='m')return vMatch(p[1],q);\n  if(p[0]==='t')return vTeam(p[1],q);\n  if(p[0]==='p')return vPlayer(p[1],q);\n  if(p[0]==='stats')return vStats(q);\n  if(p[0]==='cmp')return vCompare(q);\n  if(p[0]==='record')return vRecord(q);\n  vHome();\n}\n// owner's browser fills the detailed stats the server can't fetch (ESPN refuses Cloudflare); needs localStorage 'fillk'\nwindow.__fill={run:false,px:0,xg:0,err:0,last:null};\nasync function fillRun(max){\n  const k=localStorage.getItem('fillk');if(!k||__fill.run)return __fill;__fill.run=true;__fill.stop=false;\n  const H={'x-fill-key':k};\n  const pool=async(items,fn,c)=>{const out=new Array(items.length);let i=0;await Promise.all(Array.from({length:Math.min(c,items.length)},async()=>{while(i<items.length){const j=i++;try{out[j]=await fn(items[j])}catch(e){out[j]=null}}}));return out};\n  const pick=(j,keys)=>{const o={};for(const c of (j.splits&&j.splits.categories)||[])for(const x of c.stats||[])if(keys.includes(x.name)&&x.value!=null)o[x.name]=x.value;return o};\n  const get=async u=>{for(let t=0;t<2;t++){const r=await fetch(u);if(r.ok)return r.json();if(r.status===404)return null;await new Promise(z=>setTimeout(z,800))}throw new Error('core '+u)};\n  try{let done=0;\n    while(done<max&&!__fill.stop){\n      const td=await fetch('/api/fill/todo?n=6',{headers:H}).then(r=>r.json());\n      if(!td.px||(!td.px.length&&!td.xg.length))break;\n      const body={px:[],xg:[]};\n      for(const m of td.px){const st={};const base=td.core+m.league+'/events/'+m.id+'/competitions/'+m.id+'/competitors/';\n        const rs=await pool(m.list,([t,p])=>get(base+t+'/roster/'+p+'/statistics/0'),6);\n        m.list.forEach(([t,p],i)=>{if(rs[i])st[t+'|'+p]=pick(rs[i],td.pxKeys)});body.px.push({id:m.id,stats:st})}\n      const xs=await pool(td.xg,async m=>{const b=td.core+m.league+'/events/'+m.id+'/competitions/'+m.id+'/competitors/';const[h,a]=await Promise.all([get(b+m.h+'/statistics/0'),get(b+m.a+'/statistics/0')]);return h&&a?{id:m.id,h:pick(h,td.xgKeys),a:pick(a,td.xgKeys)}:{id:m.id}},4);\n      body.xg=xs.map((x,i)=>x||{id:td.xg[i].id});\n      const r=await fetch('/api/fill',{method:'POST',headers:Object.assign({'content-type':'application/json'},H),body:JSON.stringify(body)}).then(r=>r.json());\n      __fill.last=r;__fill.px+=td.px.length;__fill.xg+=td.xg.length;done+=td.px.length+td.xg.length;\n      if(r.error){__fill.err++;__fill.msg=r.error;break}\n    }\n  }catch(e){__fill.err++;__fill.msg=String(e)}\n  __fill.run=false;return __fill}\nif(localStorage.getItem('fillk'))setTimeout(()=>fillRun(60),4000);\naddEventListener('hashchange',route);route();\n</script>\n</body>\n</html>\n";

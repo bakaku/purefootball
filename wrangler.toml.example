@@ -1,0 +1,24 @@
+# 用 wrangler 命令行部署时才需要这个文件（网页后台部署不需要）。
+# 复制成 wrangler.toml，填上你自己的数据库 ID。wrangler.toml 已在 .gitignore 里，不会被提交。
+name = "purefootball"
+main = "dist/worker.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "node build.mjs"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "purefootball"
+database_id = "在这里填你的 D1 数据库 ID"
+
+[vars]
+# 可选：自动补数据用的 GitHub 仓库（你自己 fork 后的「用户名/仓库名」）
+# GH_FILL_REPO = "your-name/purefootball"
+
+# 密钥不要写在这里，用命令添加：
+#   npx wrangler secret put FILL_KEY
+#   npx wrangler secret put GH_DISPATCH_TOKEN

@@ -1,0 +1,25 @@
+# 自动补数据：从 ESPN 取球员详细数据和 xG，交给你的 Worker。
+# 设置方法见 docs/DEPLOY.md 第 4 步。没设置 SITE 变量时这个任务会直接跳过。
+name: fill
+on:
+  workflow_dispatch: {}      # 由 Worker 每小时触发一次，也可以在 Actions 页面手动点 Run workflow
+  # 不想让 Worker 触发的话，可以去掉下面两行前面的 #，改成 GitHub 自己定时跑（GitHub 定时任务常有延迟）
+  # schedule:
+  #   - cron: '23 * * * *'
+concurrency: { group: fill, cancel-in-progress: false }
+permissions:
+  contents: read
+jobs:
+  fill:
+    if: ${{ vars.SITE != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node fill/fill.mjs
+        env:
+          SITE: ${{ vars.SITE }}
+          FILL_KEY: ${{ secrets.FILL_KEY }}

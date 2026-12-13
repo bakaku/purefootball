@@ -1,0 +1,12 @@
+{
+  "name": "purefootball",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ad-free football stats web app on a single Cloudflare Worker + D1",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "deploy": "node build.mjs && npx wrangler deploy"
+  }
+}
