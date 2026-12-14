@@ -1128,7 +1128,7 @@ function rcurveHTML(ms){
   svg+='</g></svg>';
   const best=rs.reduce((a,m)=>m.r>a.r?m:a,rs[0]);const bh=best.team_id===best.home_id;
   return '<div class="card"><h3>'+L('单场评分','Match ratings')+' <span>'+L('平均 ','avg ')+avg.toFixed(2)+' · '+L('近 '+last5.length+' 场 ',LF('last {0} ',[last5.length]))+l5.toFixed(2)+'</span></h3>'+svg+
-    '<div class="legend">'+L('最佳一场：','Best: ')+'<a href="#/m/'+best.match_id+'">'+md(best.kickoff)+' '+L('对 ','vs ')+esc(TN(bh?best.away_name:best.home_name))+' '+best.r.toFixed(1)+'</a>'+L('。','. ')+L('虚线是这段时间的平均分。','The dashed line is the average for this period.')+' '+RATE_NOTE()+'</div></div>';
+    '<div class="legend"><span>'+L('最佳一场：','Best: ')+'<a href="#/m/'+best.match_id+'">'+md(best.kickoff)+' '+L('对 ','vs ')+esc(TN(bh?best.away_name:best.home_name))+' '+best.r.toFixed(1)+'</a></span><span>'+L('虚线是这段时间的平均分。','The dashed line is the average for this period.')+' '+RATE_NOTE()+'</span></div></div>';
 }
 // ---------- v20: similar players ----------
 async function loadSimilar(id,q){
