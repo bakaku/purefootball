@@ -66,6 +66,25 @@ Pick one:
      - Text variable `GH_FILL_REPO` = `your-github-username/repo-name`.
   3. At about minute 23 of every hour (UTC) the Worker triggers the job. At `/api/status`, `ghDispatch.status` = `204` means it worked.
 
+## Notes for users in mainland China
+
+**`workers.dev` addresses are often unreachable from mainland China.** The free `xxx.workers.dev` address Cloudflare gives you is blocked on most mainland networks (DNS poisoning or no connection). For people there to open the site without a VPN, give the Worker your own domain.
+
+**Using your own domain**
+
+1. **Buy a domain.** A common one costs roughly US$10 a year (`.com` about US$10–12; `.xyz`, `.top` and similar are often under US$2 for the first year but renew at a higher price). You can buy it from Cloudflare's own registrar (sold at cost) or any other registrar. Chinese registrars such as Alibaba Cloud or Tencent Cloud require a one-off real-name verification for the domain; that is not the same as an ICP filing.
+2. **Let Cloudflare manage the domain.** In the Cloudflare dashboard click **Add a domain**, pick the free plan and change the domain's nameservers to the two Cloudflare gives you, at the registrar where you bought it. It takes minutes to a few hours. Skip this if you bought the domain from Cloudflare.
+3. **Attach the domain to the Worker.** Open the Worker → **Settings → Domains & Routes → Add → Custom domain**, enter a subdomain such as `football.yourdomain.com` and save. Cloudflare sets up DNS and the HTTPS certificate; the new address works after a few minutes.
+4. Change the GitHub variable `SITE` from step 4 to the new address.
+
+**No ICP filing (备案) needed.** ICP filing only applies to sites hosted on servers inside mainland China. Cloudflare's free plan serves from outside the mainland, so a filing is neither needed nor possible.
+
+**Caveats**
+
+- With your own domain the site opens, but speed isn't guaranteed. Free-plan traffic is routed through Hong Kong, Japan or the US, so evenings can be slow and some networks occasionally can't connect. Reliable acceleration inside China needs Cloudflare's China Network (with JD Cloud), which requires an Enterprise plan and an ICP filing; that is usually beyond a personal project.
+- The Cloudflare dashboard (`dash.cloudflare.com`) can be slow to load or stall from the mainland. Give it time, or try another network.
+- Team crests and ESPN news links are served by ESPN and may not load in mainland China; the rest of the data is unaffected.
+
 ## Updating
 
 Take the latest `dist/worker.js` from this repository and paste it into the editor as in step 2. New tables and columns are added automatically; existing data is kept.

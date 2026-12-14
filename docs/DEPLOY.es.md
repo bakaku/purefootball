@@ -66,6 +66,25 @@ Elige una opción:
      - Variable de texto `GH_FILL_REPO` = `tu-usuario-de-github/nombre-del-repo`.
   3. Hacia el minuto 23 de cada hora (UTC) el Worker lanza la tarea. En `/api/status`, `ghDispatch.status` = `204` significa que ha funcionado.
 
+## Notas para usuarios en China continental
+
+**Las direcciones `workers.dev` a menudo no funcionan desde China continental.** La dirección gratuita `xxx.workers.dev` que da Cloudflare está bloqueada en la mayoría de las redes de China continental (envenenamiento de DNS o sin conexión). Para que la gente allí pueda abrir la web sin VPN, asigna al Worker un dominio propio.
+
+**Usar un dominio propio**
+
+1. **Compra un dominio.** Uno normal cuesta unos 10 US$ al año (`.com`, unos 10–12 US$; `.xyz`, `.top` y similares suelen costar menos de 2 US$ el primer año, pero la renovación es más cara). Puedes comprarlo en el registrador de Cloudflare (a precio de coste) o en cualquier otro. Los registradores chinos, como Alibaba Cloud o Tencent Cloud, piden una verificación de identidad del dominio; no es lo mismo que el registro ICP.
+2. **Deja que Cloudflare gestione el dominio.** En el panel de Cloudflare pulsa **Add a domain**, elige el plan gratuito y cambia los servidores de nombres (nameservers) del dominio por los dos que te da Cloudflare, en el registrador donde lo compraste. Tarda de minutos a unas horas. Si compraste el dominio en Cloudflare, sáltate este paso.
+3. **Asigna el dominio al Worker.** Abre el Worker → **Settings → Domains & Routes → Add → Custom domain**, escribe un subdominio como `futbol.tudominio.com` y guarda. Cloudflare configura el DNS y el certificado HTTPS; la nueva dirección funciona en unos minutos.
+4. Cambia la variable `SITE` de GitHub del paso 4 por la nueva dirección.
+
+**No hace falta registro ICP (备案).** El registro ICP solo se aplica a webs alojadas en servidores de China continental. El plan gratuito de Cloudflare sirve desde fuera, así que el registro ni hace falta ni es posible.
+
+**A tener en cuenta**
+
+- Con un dominio propio la web abre, pero la velocidad no está garantizada. El tráfico del plan gratuito pasa por Hong Kong, Japón o EE. UU., así que por la noche puede ir lento y algunas redes a veces no conectan. Para una aceleración fiable dentro de China hace falta la China Network de Cloudflare (con JD Cloud), que exige el plan Enterprise y el registro ICP; normalmente no compensa para un proyecto personal.
+- El panel de Cloudflare (`dash.cloudflare.com`) puede tardar en cargar o quedarse colgado desde China continental. Ten paciencia o prueba con otra red.
+- Los escudos de los equipos y los enlaces a noticias de ESPN vienen de los servidores de ESPN y puede que no carguen en China continental; el resto de los datos no se ve afectado.
+
 ## Actualizar
 
 Coge el `dist/worker.js` más reciente de este repositorio y pégalo en el editor como en el paso 2. Las tablas y columnas nuevas se añaden solas; los datos existentes se conservan.
