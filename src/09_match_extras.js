@@ -21,7 +21,7 @@ function parseShots(s, teams) {
     if (/^goal|^penalty---scored|^own-goal/.test(ty)) f |= 1;
     if (/header/i.test(ty) || /\bheader\b/i.test(text)) f |= 2;
     if (/^penalty/.test(ty)) f |= 4;
-    else if (/corner|free kick|set piece|throw in/i.test(text)) f |= 8;
+    else if (/following a (corner|set piece situation|free kick|throw in)|from a (direct )?free kick|direct free kick|from a corner/i.test(text)) f |= 8; // not "bottom left corner"
     // ESPN tags an own goal with the team that benefits (checked on 70 matches: goals per side = score)
     if (ty === 'own-goal') f |= 16;
     if (ty === 'shot-on-target' || ty === 'penalty---saved') f |= 32;
@@ -131,10 +131,10 @@ async function refreshDetail(env, m) {
   return p;
 }
 async function tickRefresh(env, now) {
-  // v21: read this season's finished matches once more for the half-by-half events (periods + fouls/offsides)
-  if (!(await kvGet(env, 'dvreset:21'))) {
+  // read this season's finished matches once more when the parser changes (v21: half-by-half events; v24: set-piece goal flag)
+  if (!(await kvGet(env, 'dvreset:24'))) {
     await env.DB.prepare("UPDATE matches SET dv=NULL WHERE dv=2 AND detail_state='final' AND kickoff>=?").bind(seasonStart(curSeason(new Date(now)))).run();
-    await kvSet(env, 'dvreset:21', { at: now });
+    await kvSet(env, 'dvreset:24', { at: now });
   }
   const r = await env.DB.prepare("SELECT id, league FROM matches WHERE dv IS NULL AND detail_state='final' AND kickoff>=? ORDER BY kickoff DESC LIMIT 2").bind(seasonStart(curSeason(new Date(now)))).all();
   for (const m of r.results || []) { try { await refreshDetail(env, m); } catch (e) { await env.DB.prepare('UPDATE matches SET dv=0 WHERE id=?').bind(m.id).run(); } }

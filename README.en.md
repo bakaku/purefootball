@@ -1,8 +1,8 @@
 # Pure Football 纯净球讯
 
-**English** · [中文](README.md)
+**English** · [中文](README.md) · [Español](README.es.md)
 
-An **ad-free** football stats web app for your phone: previews and predictions before the match, data and analysis after it. Covers the Premier League, LaLiga, Bundesliga, Serie A and Ligue 1, plus the Champions League, Europa League and Conference League. Chinese and English interface.
+An **ad-free** football stats web app for your phone: previews and predictions before the match, data and analysis after it. Covers the Premier League, LaLiga, Bundesliga, Serie A and Ligue 1, plus the Champions League, Europa League and Conference League. Chinese, English and Spanish interface.
 
 The whole app is one Cloudflare Worker and one D1 database. It runs on the free tier, with no server to manage.
 

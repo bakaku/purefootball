@@ -1,6 +1,6 @@
 # 部署说明
 
-[English](DEPLOY.en.md) · **中文**
+[English](DEPLOY.en.md) · **中文** · [Español](DEPLOY.es.md)
 
 不需要会写代码，全程在网页上操作，大约 15 分钟。全部用免费额度。
 

@@ -1,6 +1,6 @@
 # 功能介绍
 
-[English](FEATURES.en.md) · **中文**
+[English](FEATURES.en.md) · **中文** · [Español](FEATURES.es.md)
 
 下面的截图都来自真实运行中的网站（2026 年 12 月 13 日，手机尺寸）。每个页面右上角都可以切换中文 / English。
 
@@ -287,10 +287,10 @@ xG（预期进球）衡量每脚射门有多大可能进球。走势图把两队
 
 <br clear="right">
 
-### English
+### English / Español
 
 <img src="images/12_english.jpg" width="300" align="right">
 
-Every page has an English version. Tap 中 / EN in the top-right corner.
+每个页面都有英文版和西班牙语版，点右上角的 中 / EN / ES 切换。
 
 <br clear="right">

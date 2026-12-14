@@ -1,8 +1,8 @@
 # Feature tour
 
-**English** · [中文](FEATURES.md)
+**English** · [中文](FEATURES.md) · [Español](FEATURES.es.md)
 
-All screenshots are from the live site (13 December 2026, phone size). Every page can be switched between English and Chinese with 中 / EN in the top-right corner.
+All screenshots are from the live site (13 December 2026, phone size). Every page can be switched between Chinese, English and Spanish with 中 / EN / ES in the top-right corner.
 
 - [Matches](#matches): daily fixtures, previews, match pages, xG timeline, shot map, role analysis, tactical match-up
 - [Leagues](#leagues): tables, team strength, why points differ from strength, remaining schedule difficulty

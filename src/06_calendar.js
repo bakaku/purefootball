@@ -24,19 +24,20 @@ function icsFold(line) { // RFC 5545: lines over 75 octets continue on the next 
   out.push(cur); return out.join('\r\n ');
 }
 async function calIcs(req, env, u, ctx) {
-  const zh = u.searchParams.get('lang') !== 'en';
+  const lang = ['en', 'es'].includes(u.searchParams.get('lang')) ? u.searchParams.get('lang') : 'zh', zh = lang === 'zh';
+  const W = (z, e, s) => lang === 'zh' ? z : lang === 'es' ? s : e;
   // ?sub=<id>: a fixed link whose team list the page keeps up to date (POST /api/sub); ?teams=1,2 still works
   let teams = u.searchParams.get('teams') || '';
   const sub = u.searchParams.get('sub');
   if (sub && SUB_ID.test(sub)) { await init(env); teams = ((await kvGet(env, 'sub:' + sub)) || []).join(','); }
   const ids = [...new Set(teams.split(',').filter(x => /^\d+$/.test(x)))].slice(0, 12).sort();
   // calendar apps re-poll often: edge cache (custom domains only; a no-op on workers.dev), then a 1-hour copy in kv
-  const key = new Request(u.origin + '/cal.ics?teams=' + ids.join(',') + '&lang=' + (zh ? 'zh' : 'en'));
+  const key = new Request(u.origin + '/cal.ics?teams=' + ids.join(',') + '&lang=' + lang);
   const cache = caches.default;
   const hit = await cache.match(key);
   if (hit) return hit;
   await init(env);
-  const kvk = 'cal:' + ids.join(',') + ':' + (zh ? 'zh' : 'en') + ':' + u.host;
+  const kvk = 'cal:' + ids.join(',') + ':' + lang + ':' + u.host;
   const send = body => new Response(body, { headers: {
     'content-type': 'text/calendar; charset=utf-8', 'content-disposition': 'inline; filename="purefootball.ics"',
     'cache-control': 'public, max-age=3600' } });
@@ -55,18 +56,18 @@ async function calIcs(req, env, u, ctx) {
   const LN = Object.fromEntries(LEAGUES.map(([k, z]) => [k, zh ? z : EN[k] || k]));
   const stamp = icsTime(Date.now());
   const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//purefootball//cal//ZH', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
-    'X-WR-CALNAME:' + icsEsc(zh ? '纯净球讯 · 我的球队' : 'Pure Football · My teams'), 'X-WR-TIMEZONE:UTC',
+    'X-WR-CALNAME:' + icsEsc(W('纯净球讯 · 我的球队', 'Pure Football · My teams', 'Pure Football · Mis equipos')), 'X-WR-TIMEZONE:UTC',
     'REFRESH-INTERVAL;VALUE=DURATION:PT1H', 'X-PUBLISHED-TTL:PT1H'];
   for (const m of rows) {
     const h = TN(m.home_name), a = TN(m.away_name);
     const done = m.completed && m.home_score != null;
-    const pens = done && m.home_so != null ? ' (' + (zh ? '点球 ' : 'pens ') + m.home_so + '-' + m.away_so + ')' : '';
+    const pens = done && m.home_so != null ? ' (' + W('点球 ', 'pens ', 'pen. ') + m.home_so + '-' + m.away_so + ')' : '';
     const title = (done ? h + ' ' + m.home_score + '-' + m.away_score + ' ' + a + pens : h + ' vs ' + a) + ' · ' + (LN[m.league] || m.league);
     const st = new Date(m.kickoff).getTime();
     const cancelled = /postpon|cancel|延期|取消/i.test(m.status || '');
     L.push('BEGIN:VEVENT', 'UID:' + m.id + '@purefootball', 'DTSTAMP:' + stamp, 'DTSTART:' + icsTime(st), 'DTEND:' + icsTime(st + 2 * HOUR),
-      'SUMMARY:' + icsEsc((cancelled ? (zh ? '[延期] ' : '[Postponed] ') : '') + title),
-      'DESCRIPTION:' + icsEsc((zh ? '比赛详情：' : 'Match page: ') + u.origin + '/#/m/' + m.id),
+      'SUMMARY:' + icsEsc((cancelled ? W('[延期] ', '[Postponed] ', '[Aplazado] ') : '') + title),
+      'DESCRIPTION:' + icsEsc(W('比赛详情：', 'Match page: ', 'Partido: ') + u.origin + '/#/m/' + m.id),
       'URL:' + u.origin + '/#/m/' + m.id);
     if (m.venue) L.push('LOCATION:' + icsEsc(m.venue));
     if (cancelled) L.push('STATUS:CANCELLED');

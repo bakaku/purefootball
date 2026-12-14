@@ -125,7 +125,7 @@ async function apiPlayer(env, id, u) {
     for (const k of PXM) if (k !== 'xg' && k !== 'xa') delete o[k];
     return o;
   });
-  return json({ id, from, to, matches }, 200, 60);
+  return json({ id, from, to, pos: usual || '', matches }, 200, 60);
 }
 const KO = ['knockout-round-playoffs', 'round-of-32', 'round-of-16', 'quarterfinals', 'semifinals', 'final'];
 async function apiBracket(env, u) {

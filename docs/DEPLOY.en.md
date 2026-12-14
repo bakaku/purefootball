@@ -1,6 +1,6 @@
 # Deployment guide
 
-**English** · [中文](DEPLOY.md)
+**English** · [中文](DEPLOY.md) · [Español](DEPLOY.es.md)
 
 No coding needed: everything is done in a web browser and takes about 15 minutes, all on free tiers.
 
