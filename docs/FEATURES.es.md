@@ -75,7 +75,7 @@ Los toques, toques en el área, tiros y xG de cada jugador en el partido se comp
 
 <img src="images/es/04d_match_role.jpg" width="300" align="right">
 
-Toca un jugador para ver el detalle. La pregunta que responde es "¿no le llegaron ocasiones o falló las que tuvo?". Haaland tuvo aquí 1,98 de xG frente a su habitual 0,46 por 90: el equipo le abasteció más que de costumbre, pero marcó una vez y falló dos ocasiones claras.
+Toca un jugador para ver el detalle. La pregunta que responde es "¿no le llegaron ocasiones o falló las que tuvo?". Haaland tuvo aquí 1,98 de xG frente a su habitual 0,69 por partido: el equipo le abasteció más que de costumbre, pero marcó una vez y falló dos ocasiones claras.
 
 Más abajo: el xG de cada uno de sus tiros, las cifras de la primera y la segunda parte, y las crónicas posteriores que le mencionan.
 

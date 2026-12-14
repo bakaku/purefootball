@@ -75,7 +75,7 @@ Each player's touches, touches in the box, shots and xG in this match are compar
 
 <img src="images/en/04d_match_role.jpg" width="300" align="right">
 
-Tap a player for the details. The question it answers is "did he get no chances, or miss the ones he had?" Haaland had 1.98 xG here against a usual 0.46 per 90: the team served him more than usual, but he scored once and missed two big chances.
+Tap a player for the details. The question it answers is "did he get no chances, or miss the ones he had?" Haaland had 1.98 xG here against his usual 0.69 a game: the team served him more than usual, but he scored once and missed two big chances.
 
 Further down: the xG of each of his shots, first-half vs second-half numbers, and post-match reports that mention him.
 
