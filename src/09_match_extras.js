@@ -4,8 +4,10 @@
 
 // ======================= v20 features =======================
 // ---------- shots, closing odds and team-style numbers from the ESPN summary ----------
-// shot flags: 1 goal, 2 header, 4 penalty, 8 set piece, 16 own goal, 32 on target, 64 blocked, 128 woodwork
-const SHOT_RE = /^(shot-|goal|penalty---(scored|saved|missed)|own-goal)/;
+// shot flags: 1 goal, 2 header, 4 penalty, 8 set piece, 16 own goal, 32 on target, 64 blocked, 128 woodwork,
+// 256 fast break, 512 through ball, 1024 cross, 2048 headed pass, 4096 very close range, 8192 direct free kick (these feed shotXg)
+const SHOT_V = 1; // detail.sv: rows carry the bits from 256 up and the passer (index 7)
+const SHOT_RE = /^(shot-|goal|penalty---(scored|saved|missed|hit-woodwork)|own-goal)/;
 function parseShots(s, teams) {
   const names = {};
   for (const side of ['home', 'away']) if (teams[side]?.name) names[teams[side].name] = side === 'home' ? 0 : 1;
@@ -26,11 +28,17 @@ function parseShots(s, teams) {
     if (ty === 'own-goal') f |= 16;
     if (ty === 'shot-on-target' || ty === 'penalty---saved') f |= 32;
     if (ty === 'shot-blocked') f |= 64;
-    if (ty === 'shot-hit-woodwork') f |= 128;
+    if (/hit-woodwork$/.test(ty)) f |= 128;
+    if (/fast break/i.test(text)) f |= 256;
+    if (/through ball/i.test(text)) f |= 512;
+    if (/with a cross/i.test(text)) f |= 1024;
+    if (/headed pass/i.test(text)) f |= 2048;
+    if (/very close range/i.test(text)) f |= 4096;
+    if (/direct free kick|from a free kick/i.test(text)) f |= 8192;
     const mm = evMin(c.time?.displayValue || p.clock?.displayValue);
     const x = Number.isFinite(p.fieldPositionX) ? +p.fieldPositionX : null, y = Number.isFinite(p.fieldPositionY) ? +p.fieldPositionY : null;
     const who = p.participants?.[0]?.athlete?.displayName || '';
-    out.push([mm ? mm.b + mm.x : 0, side, x, y, f, who, p.period?.number || 0]);
+    out.push([mm ? mm.b + mm.x : 0, side, x, y, f, who, p.period?.number || 0, p.participants?.[1]?.athlete?.displayName || '']);
   }
   out.sort((a, b) => a[6] - b[6] || a[0] - b[0]);
   // v21 keeps the period (index 6) so stoppage time of the first half stays in the first half
@@ -89,14 +97,18 @@ function styleOf(stats, shots) {
   }
   return o;
 }
-// shot xG from location: logistic in distance and goal-mouth angle (headers lower, penalties 0.76).
-// Only the shape matters when ESPN has the team xG: each side's shots are rescaled to ESPN's total.
+// shot xG from position and commentary text: logistic, fitted on 1,058 matches (30,225 shots, Jul-Dec 2026) against ESPN's own xG.
+// Fitted on the first 65% and checked on the later 370 matches: 0.94 correlation with ESPN per team and match, average miss 0.24 goals.
+// When ESPN has the team xG only the shape matters: each side's shots are rescaled to ESPN's total.
+const PEN_XG = 0.788;
 function shotXg(x, y, f) {
-  if (f & 4) return 0.76;
-  if (x == null || y == null) return 0.08;
+  if (f & 4) return PEN_XG;
+  if (x == null || y == null) { x = 88; y = 50; }
   const dx = Math.max(0.5, (100 - x) * 1.05), dy = (y - 50) * 0.68, d = Math.hypot(dx, dy);
   let a = Math.atan2(7.32 * dx, dx * dx + dy * dy - 13.4); if (a < 0) a += Math.PI;
-  const z = -1.0 - 0.11 * d + 1.1 * a - (f & 2 ? 0.9 : 0);
+  const head = f & 2 ? 1 : 0, set = f & 8 && !(f & 8192);
+  const z = -6.7782 - 0.1864 * d + 3.6237 * a + 2.1913 * Math.log(d) + head * (2.3816 - 0.2535 * d - 1.3673 * a)
+    + (f & 8192 && !head ? 0.9182 : 0) + (f & 256 ? 0.7231 : 0) + (f & 512 ? 1.1128 : 0) - (f & 1024 ? 0.233 : 0) - (f & 2048 ? 0.3327 : 0) - (f & 4096 ? 0.2841 : 0) - (set ? 0.4437 : 0);
   return 1 / (1 + Math.exp(-z));
 }
 function xgTimeline(m, d) {
@@ -119,7 +131,7 @@ function xgTimeline(m, d) {
   const og = [0, 1].map(side => pts.filter(p => p[1] === side && (p[3] & 16)).length);
   const ph = dist(0), pa = dist(1); let w = 0, dr = 0, l = 0;
   ph.forEach((a, i) => pa.forEach((b, j) => { const g1 = i + og[0], g2 = j + og[1]; if (g1 > g2) w += a * b; else if (g1 === g2) dr += a * b; else l += a * b; }));
-  return { pts, tot, espn, scaled, wdl: [+w.toFixed(3), +dr.toFixed(3), +l.toFixed(3)] };
+  return { pts, tot, espn, scaled, est: m.xgest === 1, wdl: [+w.toFixed(3), +dr.toFixed(3), +l.toFixed(3)] };
 }
 // re-read a finished match's summary for shots / odds / style (no pstats rewrite)
 async function refreshDetail(env, m) {
@@ -165,7 +177,7 @@ function matchRating(r, grp) {
   if (s > 8.5) s = 8.5 + (s - 8.5) * 0.6;
   return Math.round(clamp(s, 3, 10) * 10) / 10;
 }
-const PX_SEL = 'x.player_id IS NOT NULL hasx, ' + PXM.map(k => 'x.' + k).join(', ');
+const PX_SEL = 'x.player_id IS NOT NULL AND COALESCE(x.xe,0)<2 hasx, x.xe, ' + PXM.map(k => 'x.' + k).join(', ');
 // most-played position per player (subs have no position in the match feed)
 async function usualPos(env, ids) {
   const out = {};
@@ -268,9 +280,9 @@ async function apiStyle(env, league) {
   const cs = curSeason(), ck = 'sty1:' + league;
   const c = await kvGet(env, ck, HOUR);
   if (c) return c;
-  const rows = (await env.DB.prepare('SELECT id, home_id, away_id, home_name, away_name, home_score hg, away_score ag, hxg, axg, sty FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL').bind(league, cs).all()).results || [];
+  const rows = (await env.DB.prepare('SELECT id, home_id, away_id, home_name, away_name, home_score hg, away_score ag, hxg, axg, xgest, sty FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL').bind(league, cs).all()).results || [];
   const T = {};
-  const t0 = (id, name) => T[id] ??= { id, name, n: 0, ns: 0, poss: 0, pas: 0, pasa: 0, opas: 0, crs: 0, lb: 0, def: 0, sh: 0, osh: 0, sot: 0, gf: 0, ga: 0, nx: 0, xg: 0, xga: 0, xsh: 0, xosh: 0, spg: 0, peng: 0, opg: 0, bx: 0, shn: 0, dist: 0, nd: 0, cor: 0 };
+  const t0 = (id, name) => T[id] ??= { id, name, n: 0, ns: 0, poss: 0, pas: 0, pasa: 0, opas: 0, crs: 0, lb: 0, def: 0, sh: 0, osh: 0, sot: 0, gf: 0, ga: 0, nx: 0, nxe: 0, xg: 0, xga: 0, xsh: 0, xosh: 0, spg: 0, peng: 0, opg: 0, bx: 0, shn: 0, dist: 0, nd: 0, cor: 0 };
   for (const m of rows) {
     const H = t0(m.home_id, m.home_name), A = t0(m.away_id, m.away_name);
     H.n++; A.n++; H.gf += m.hg; H.ga += m.ag; A.gf += m.ag; A.ga += m.hg;
@@ -280,14 +292,14 @@ async function apiStyle(env, league) {
       me.ns++; me.poss += a.poss; me.pas += a.pas || 0; me.pasa += a.pasa || 0; me.opas += b.pas || 0; me.crs += a.crs || 0; me.lb += a.lb || 0;
       me.def += (a.tk || 0) + (a.itc || 0) + (a.fc || 0); me.sh += a.sh || 0; me.osh += b.sh || 0; me.sot += a.sot || 0; me.cor += a.cor || 0;
       me.spg += a.spg || 0; me.peng += a.peng || 0; me.opg += a.opg || 0; me.bx += a.bx || 0; me.shn += (a.sh || 0); me.dist += a.dist || 0; me.nd += a.ns || 0;
-      if (xg != null && xga != null) { me.nx++; me.xg += xg; me.xga += xga; me.xsh += a.sh || 0; me.xosh += b.sh || 0; }
+      if (xg != null && xga != null) { me.nx++; if (m.xgest === 1) me.nxe++; me.xg += xg; me.xga += xga; me.xsh += a.sh || 0; me.xosh += b.sh || 0; }
     }
   }
   const r2 = (v, d = 2) => v == null || !Number.isFinite(v) ? null : +v.toFixed(d);
   const teams = Object.values(T).map(t => {
     const goals = t.spg + t.peng + t.opg;
     return {
-      id: t.id, name: t.name, n: t.n, ns: t.ns, nx: t.nx,
+      id: t.id, name: t.name, n: t.n, ns: t.ns, nx: t.nx, nxe: t.nxe,
       poss: t.ns ? r2(t.poss / t.ns, 1) : null,
       pacc: t.pas ? r2(100 * t.pasa / t.pas, 1) : null,
       pas: t.ns ? r2(t.pas / t.ns, 0) : null,
@@ -317,7 +329,7 @@ async function apiCupSim(env, league) {
   const c = await kvGet(env, ck, 30 * MIN);
   if (c) return c;
   // strength from every UEFA match of this season (all three cups) plus last season's at weight 0.4
-  const all = (await env.DB.prepare("SELECT id, league, season, stage, kickoff, completed, home_id, home_name, away_id, away_name, home_score hg, away_score ag, hxg, axg FROM matches WHERE league LIKE 'uefa.%' AND season>=? ORDER BY kickoff").bind(cs - 1).all()).results || [];
+  const all = (await env.DB.prepare("SELECT id, league, season, stage, kickoff, completed, home_id, home_name, away_id, away_name, home_score hg, away_score ag, hxg, axg, xgest FROM matches WHERE league LIKE 'uefa.%' AND season>=? ORDER BY kickoff").bind(cs - 1).all()).results || [];
   const fitMs = [];
   for (const m of all) {
     if (!m.completed || m.hg == null || m.ag == null) continue;
@@ -343,7 +355,7 @@ async function apiCupSim(env, league) {
   const str = {};
   for (const id of Object.keys(T)) { const x = M.T[id]; str[id] = [x ? +x.att.toFixed(3) : 1, x ? +x.def.toFixed(3) : 1, x ? x.n : 0]; }
   const ko = all.filter(m => m.league === league && m.season === cs && m.stage !== 'league-phase').length;
-  const out = { league, season: cs, H: +M.H.toFixed(3), A: +M.A.toFixed(3), teams: Object.values(T), left, str, played: phase.length - left.length, total: phase.length, ko, fitN: fitMs.length };
+  const out = { league, season: cs, H: +M.H.toFixed(3), A: +M.A.toFixed(3), teams: Object.values(T), left, str, played: phase.length - left.length, total: phase.length, ko, fitN: fitMs.length, xgE: all.filter(m => m.completed && m.hxg != null && m.xgest === 1).length };
   await kvSet(env, ck, out);
   return out;
 }

@@ -40,7 +40,7 @@ async function extRows(env, m, detail) {
   // second chance for the ones that failed, while the tick's core budget lasts
   const failed = res.map((r, k) => r ? -1 : k).filter(k => k >= 0);
   for (const k of failed) { if (coreBlocked || coreN >= CORE_MAX) break; res[k] = await one(list[k]); }
-  return { ...extBuild(env, m, list, res), err, blocked: coreBlocked };
+  return { ...extBuild(env, m, list, res, detail), err, blocked: coreBlocked };
 }
 function extList(detail) {
   const list = [];
@@ -48,13 +48,14 @@ function extList(detail) {
   return list;
 }
 // res[i] = [tid, p, o] or null for list[i]; o holds our px keys
-function extBuild(env, m, list, res) {
+function extBuild(env, m, list, res, detail) {
   const ok = res.filter(Boolean);
   if (ok.length < list.length * 0.6) return { state: null, ok: ok.length, total: list.length };
   // seasons without the detailed feed answer with all zeros
   if (!ok.some(([, , o]) => (o.pas || 0) > 0 || (o.tch || 0) > 0 || (o.tk || 0) > 0)) return { state: 2, ok: ok.length, total: list.length };
-  const rows = ok.map(([tid, p, o]) => '(' + [p.id, m.id, m.season, tid, m.kickoff, p.pos === 'SUB' ? null : (p.pos || null), p.s?.mins || 0, ...PXM.map(k => o[k] ?? null)].map(lit).join(',') + ')');
-  return { state: 1, ok: ok.length, total: list.length, stmt: env.DB.prepare('INSERT OR REPLACE INTO px(' + PXCOLS.join(',') + ') VALUES ' + rows.join(',')) };
+  const xe = estimatePx(detail, ok) ? 1 : null;
+  const rows = ok.map(([tid, p, o]) => '(' + [p.id, m.id, m.season, tid, m.kickoff, p.pos === 'SUB' ? null : (p.pos || null), p.s?.mins || 0, ...PXM.map(k => o[k] ?? null), xe].map(lit).join(',') + ')');
+  return { state: 1, ok: ok.length, total: list.length, stmt: env.DB.prepare('INSERT OR REPLACE INTO px(' + PXCOLS.join(',') + ',xe) VALUES ' + rows.join(',')) };
 }
 async function fetchOld(env, m) {
   const now = Date.now();

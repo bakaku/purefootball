@@ -110,9 +110,11 @@ async function tick(env) {
   if (slot >= 0) { try { await savePreds(env, LEAGUES.filter(l => !l[2])[slot][0], now); } catch (e) { /* next hour */ } }
   // team xG for finished matches: odd minutes only (even minutes belong to the player-stats backfill), 2 matches = 4 requests
   if (new Date(now).getUTCMinutes() % 2 === 1) { try { await tickTeamXg(env); } catch (e) { /* next tick */ } }
+  // no ESPN xG hours after the match: use our own estimate until ESPN has one
+  if (minute % 2 === 1) { try { await tickXgEst(env, now); } catch (e) { /* next tick */ } }
   // archive news for matches that finished 1.5-6 days ago (ESPN team feeds only reach back about a week)
   if (new Date(now).getUTCMinutes() === 41) { try { await tickNews(env, now); } catch (e) { /* next hour */ } }
   // once an hour drop player-table caches nobody has refreshed for a day
-  if (new Date(now).getUTCMinutes() === 7) await env.DB.prepare("DELETE FROM kv WHERE (k LIKE 'pl:%' OR k LIKE 'pl2:%' OR k LIKE 'pl3:%' OR k LIKE 'cal:%' OR k LIKE 'rt:%' OR k LIKE 'rt2:%' OR k LIKE 'tr:%' OR k LIKE 'tr2:%' OR k LIKE 'tr3:%' OR k LIKE 'tr4:%' OR k LIKE 'tl1:%' OR k LIKE 'tl2:%' OR k LIKE 'tl3:%' OR k LIKE 'tr5:%' OR k LIKE 'txg:%' OR k LIKE 'rec1:%' OR k LIKE 'sty1:%' OR k LIKE 'cs1:%' OR k LIKE 'role1:%' OR k LIKE 'tac1:%' OR k LIKE 'taca1:%') AND t<?").bind(now - DAY).run();
+  if (new Date(now).getUTCMinutes() === 7) await env.DB.prepare("DELETE FROM kv WHERE (k LIKE 'pl:%' OR k LIKE 'pl2:%' OR k LIKE 'pl3:%' OR k LIKE 'pl4:%' OR k LIKE 'cal:%' OR k LIKE 'rt:%' OR k LIKE 'rt2:%' OR k LIKE 'tr:%' OR k LIKE 'tr2:%' OR k LIKE 'tr3:%' OR k LIKE 'tr4:%' OR k LIKE 'tl1:%' OR k LIKE 'tl2:%' OR k LIKE 'tl3:%' OR k LIKE 'tr5:%' OR k LIKE 'txg:%' OR k LIKE 'rec1:%' OR k LIKE 'sty1:%' OR k LIKE 'cs1:%' OR k LIKE 'role1:%' OR k LIKE 'tac1:%' OR k LIKE 'taca1:%') AND t<?").bind(now - DAY).run();
 }
 

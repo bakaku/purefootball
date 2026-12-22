@@ -11,10 +11,10 @@ function tacRow(m, tid) {
     id: m.id, k: m.kickoff, lg: m.league, ha: h ? 'H' : 'A', opp: h ? m.away_name : m.home_name, oppId: h ? m.away_id : m.home_id,
     gf: h ? m.home_score : m.away_score, ga: h ? m.away_score : m.home_score,
     poss, ppda: m[s + 'ppda'], oppda: m[o + 'ppda'], tib: m[s + 'tib'], otib: m[o + 'tib'], pae: m[s + 'pae'], opae: m[o + 'pae'],
-    sib: m[s + 'sib'], osib: m[o + 'sib'], pwa: m[s + 'pwa'], opwa: m[o + 'pwa'], xg: m[s + 'xg'], xga: m[o + 'xg'],
+    sib: m[s + 'sib'], osib: m[o + 'sib'], pwa: m[s + 'pwa'], opwa: m[o + 'pwa'], xg: m[s + 'xg'], xga: m[o + 'xg'], xe: m.xgest === 1 ? 1 : 0,
   };
 }
-const TAC_COLS = 'id, league, kickoff, home_id, away_id, home_name, away_name, home_score, away_score, sty, hppda, appda, htib, atib, hpae, apae, hsib, asib, hpwa, apwa, hxg, axg';
+const TAC_COLS = 'id, league, kickoff, home_id, away_id, home_name, away_name, home_score, away_score, sty, hppda, appda, htib, atib, hpae, apae, hsib, asib, hpwa, apwa, hxg, axg, xgest';
 async function apiTactics(env, tid) {
   const cs = curSeason(), ck = 'tac1:' + tid;
   const c = await kvGet(env, ck, HOUR);

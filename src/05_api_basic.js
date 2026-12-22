@@ -94,11 +94,11 @@ async function apiPlayers(env, u) {
   const having = [sk === 'mins' || sk === 'apps' ? '' : sort + '>0', per90 ? minCol + '>=' + minMins : ''].filter(Boolean);
   const sql = `SELECT p.player_id id, MAX(p.name) name, MAX(CASE WHEN p.pos<>'' THEN p.kickoff||'|'||p.pos END) lp, MAX(p.kickoff||'|'||p.team_id||'|'||COALESCE(p.tname,'')) lt, COUNT(*) apps, SUM(p.starter) starts, SUM(p.mins) mins,
     SUM(p.goals) goals, SUM(p.assists) assists, SUM(p.shots) shots, SUM(p.sot) sot, SUM(p.yc) yc, SUM(p.rc) rc, SUM(p.fc) fc, SUM(p.fs) fs, SUM(p.saves) saves, SUM(p.conc) conc, SUM(p.og) og,
-    ROUND(SUM(x.xg), 2) xg, ROUND(SUM(x.xa), 2) xa, ${XM} xgm, ${GX} gx, SUM(CASE WHEN x.player_id IS NOT NULL THEN p.assists ELSE 0 END) ax
+    ROUND(SUM(x.xg), 2) xg, ROUND(SUM(x.xa), 2) xa, ${XM} xgm, ${GX} gx, SUM(CASE WHEN x.player_id IS NOT NULL THEN p.assists ELSE 0 END) ax, SUM(CASE WHEN x.xe>0 THEN 1 ELSE 0 END) xen
     FROM pstats p LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE ${where} GROUP BY p.player_id${having.length ? ' HAVING ' + having.join(' AND ') : ''}
     ORDER BY ROUND(${sort}, 6) DESC, SUM(p.mins) ${per90 ? 'DESC' : 'ASC'}, MAX(p.name) LIMIT 100`;
   // the aggregate reads every pstats row in the date range: cache it for PLAYERS_TTL so repeat views read 1 row
-  const ck = 'pl3:' + [from, u.searchParams.get('to') || 'now', league, sk, team || '', minMins].join('|');
+  const ck = 'pl4:' + [from, u.searchParams.get('to') || 'now', league, sk, team || '', minMins].join('|');
   let players = await kvGet(env, ck, PLAYERS_TTL);
   if (!players) {
     players = (await env.DB.prepare(sql).bind(...b).all()).results.map(r => {

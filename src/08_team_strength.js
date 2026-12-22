@@ -82,7 +82,7 @@ function xgStmt(env, id, h, a) {
   const ni = v => Number.isFinite(+v) && v !== null && v !== '' ? Math.round(+v) : null;
   // box touches / entries only count when both sides have touches (old feeds answer zeros)
   const tk = ni(h.touches) > 0 && ni(a.touches) > 0;
-  return env.DB.prepare('UPDATE matches SET hxg=?, axg=?, hxsp=?, axsp=?, hxot=?, axot=?, xgst=?, htib=?, atib=?, hpae=?, apae=?, htch=?, atch=?, hppda=?, appda=?, hpwa=?, apwa=?, hsib=?, asib=?, tv=? WHERE id=?')
+  return env.DB.prepare('UPDATE matches SET ' + (ok ? 'hxg=?, axg=?, hxsp=?, axsp=?, hxot=?, axot=?, xgest=NULL, xv=CASE WHEN xgest=1 AND ext=1 THEN NULL ELSE xv END' : 'hxg=COALESCE(?, CASE WHEN xgest=1 THEN hxg END), axg=COALESCE(?, CASE WHEN xgest=1 THEN axg END), hxsp=COALESCE(?, CASE WHEN xgest=1 THEN hxsp END), axsp=COALESCE(?, CASE WHEN xgest=1 THEN axsp END), hxot=?, axot=?') + ', xgst=?, htib=?, atib=?, hpae=?, apae=?, htch=?, atch=?, hppda=?, appda=?, hpwa=?, apwa=?, hsib=?, asib=?, tv=? WHERE id=?')
     .bind(ok ? hx : null, ok ? ax : null, ok ? num(h.expectedGoalsSetPlay) : null, ok ? num(a.expectedGoalsSetPlay) : null, ok ? num(h.expectedGoalsOnTarget) : null, ok ? num(a.expectedGoalsOnTarget) : null, ok ? 1 : 2,
       tk ? ni(h.touchesInOppBox) : null, tk ? ni(a.touchesInOppBox) : null, tk ? ni(h.penAreaEntries) : null, tk ? ni(a.penAreaEntries) : null, tk ? ni(h.touches) : null, tk ? ni(a.touches) : null,
       tk ? num(h.ppda) : null, tk ? num(a.ppda) : null, tk ? ni(h.possWonAtt3rd) : null, tk ? ni(a.possWonAtt3rd) : null, tk ? ni(h.attemptsIbox) : null, tk ? ni(a.attemptsIbox) : null, tk ? 1 : 2, id);
@@ -122,18 +122,19 @@ async function tmPrior(env, league, season) {
 // Everything the strength page and the "why the gap" breakdown share: matches, xG, prior, which model, the fit.
 async function tmBase(env, league) {
   const season = curSeason();
-  const r = await env.DB.prepare('SELECT id, kickoff, home_id, home_name, away_id, away_name, home_score hg, away_score ag, hxg, axg, hxsp, axsp, hxot, axot FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL AND away_score IS NOT NULL ORDER BY kickoff').bind(league, season).all();
+  const r = await env.DB.prepare('SELECT id, kickoff, home_id, home_name, away_id, away_name, home_score hg, away_score ag, hxg, axg, hxsp, axsp, hxot, axot, xgest FROM matches WHERE league=? AND season=? AND completed=1 AND home_score IS NOT NULL AND away_score IS NOT NULL ORDER BY kickoff').bind(league, season).all();
   const ms = (r.results || []).map(m => {
     const ok = m.hxg != null && m.axg != null;
     return { id: String(m.id), kickoff: m.kickoff, home_id: m.home_id, home_name: m.home_name, away_id: m.away_id, away_name: m.away_name, hg: +m.hg, ag: +m.ag,
-      hx: ok ? +m.hxg : null, ax: ok ? +m.axg : null, hsp: ok ? m.hxsp : null, asp: ok ? m.axsp : null, hot: ok ? m.hxot : null, aot: ok ? m.axot : null };
+      hx: ok ? +m.hxg : null, ax: ok ? +m.axg : null, hsp: ok ? m.hxsp : null, asp: ok ? m.axsp : null, hot: ok ? m.hxot : null, aot: ok ? m.axot : null, xe: ok && m.xgest === 1 ? 1 : 0 };
   });
   const prior = await tmPrior(env, league, season - 1);
   const xgN = ms.filter(m => m.hx != null).length, cov = ms.length ? xgN / ms.length : 0;
+  const xgE = ms.filter(m => m.xe).length, xgK = xgN + (xgE ? 'e' + xgE : ''); // xgE: matches with our own estimate
   // backtests only change when a match finishes or new xG arrives
   let bt = null, btx = null;
   if (ms.length >= 60) {
-    const bk = 'tbt:' + league + ':' + ms.length + ':' + xgN + ':' + prior.length, cb = await kvGet(env, bk, 7 * DAY);
+    const bk = 'tbt:' + league + ':' + ms.length + ':' + xgK + ':' + prior.length, cb = await kvGet(env, bk, 7 * DAY);
     if (cb) ({ bt, btx } = cb);
     else {
       const o = { k: TM_K, minPlayed: Math.round(ms.length * 0.4), prior };
@@ -146,7 +147,7 @@ async function tmBase(env, league) {
   const M = tmFit(tmBlend(ms, w).concat(prior), TM_K);
   // teams of this season only (the prior brings in relegated sides)
   const cur = new Set(); for (const m of ms) { cur.add(m.home_id); cur.add(m.away_id); }
-  return { season, ms, prior, M, w, xgN, cov, bt, btx, cur };
+  return { season, ms, prior, M, w, xgN, xgE, xgK, cov, bt, btx, cur };
 }
 
 // ---------- why points differ from the rating ----------
@@ -266,7 +267,7 @@ async function apiTeamLuck(env, league) {
   const M0 = tmFit(tmBlend(B.ms, B.w), 0.5);
   const L = luckCompute(ms, B.M, M0);
   // honest pre-match view: walk-forward chances (no later results used), and the chances actually stored before kickoff where we have them
-  const wk = 'twf:' + league + ':' + B.ms.length + ':' + B.xgN + ':' + B.w + ':' + B.prior.length;
+  const wk = 'twf:' + league + ':' + B.ms.length + ':' + B.xgK + ':' + B.w + ':' + B.prior.length;
   let WF = await kvGet(env, wk, 7 * DAY);
   if (!WF) { WF = tmWalk(B.ms, B.w, B.prior); await kvSet(env, wk, WF); }
   let PR = {};
@@ -283,7 +284,7 @@ async function apiTeamLuck(env, league) {
   const model = { H: +B.M.H.toFixed(4), A: +B.M.A.toFixed(4), k: TM_K, w: B.w, wp: TM_PRIOR, T: Object.fromEntries(Object.values(B.M.T).map(t => [t.id, [+t.att.toFixed(4), +t.def.toFixed(4)]])),
     // last season's matches, which every refit in the replay includes exactly like the real fit
     pm: B.prior.map(m => [m.home_id, m.away_id, m.hg, m.ag]) };
-  const out = { league, season: B.season, w: B.w, ...L, model };
+  const out = { league, season: B.season, w: B.w, xgE: B.xgE, ...L, model };
   await kvSet(env, k, out);
   return out;
 }
@@ -437,7 +438,7 @@ async function apiTeamTrend(env, league) {
   const names = {};
   for (const m of left.concat(B.ms)) { names[m.home_id] = m.home_name; names[m.away_id] = m.away_name; }
   const ids = Object.keys(names);
-  const key = ['ttw1', league, B.season, B.ms.length, B.xgN, B.w, B.prior.length, ids.join(',')].join(':');
+  const key = ['ttw1', league, B.season, B.ms.length, B.xgK, B.w, B.prior.length, ids.join(',')].join(':');
   let out = await kvGet(env, key, 7 * DAY);
   if (!out) {
     out = { league, ...teamTrend(B, ids, names) };
@@ -450,7 +451,7 @@ async function apiTeamRating(env, league) {
   const k = 'tr7:' + league;
   const c = await kvGet(env, k, HOUR);
   if (c) return c;
-  const { season, ms, M, w, xgN, cov, bt: bt0, btx, cur, prior } = await tmBase(env, league);
+  const { season, ms, M, w, xgN, xgE, cov, bt: bt0, btx, cur, prior } = await tmBase(env, league);
   const left = (await env.DB.prepare('SELECT id, kickoff, home_id, home_name, home_abbr, away_id, away_name, away_abbr FROM matches WHERE league=? AND season=? AND completed=0 ORDER BY kickoff').bind(league, season).all()).results || [];
   const names = {};
   for (const m of left) { names[m.home_id] ??= m.home_name; names[m.away_id] ??= m.away_name; }
@@ -512,7 +513,7 @@ async function apiTeamRating(env, league) {
   }
   const bt = w ? btx : bt0;
   const projTotal = teams.reduce((s, t) => s + t.proj, 0), allGames = ms.length + left.length;
-  const out = { league, season, sosFixtures: enough ? fixtures.map(row => [...row.slice(0, 7), +row[7].toFixed(3), +row[8].toFixed(3)]) : null, abbr, matches: ms.length, left: left.length, source: w ? 'blend' : 'goals', xgW: w, xgN, xgCov: +cov.toFixed(3), prior: prior.length, priorW: TM_PRIOR,
+  const out = { league, season, sosFixtures: enough ? fixtures.map(row => [...row.slice(0, 7), +row[7].toFixed(3), +row[8].toFixed(3)]) : null, abbr, matches: ms.length, left: left.length, source: w ? 'blend' : 'goals', xgW: w, xgN, xgE, xgCov: +cov.toFixed(3), prior: prior.length, priorW: TM_PRIOR,
     // both models' backtests, so the page can show why this one is used
     bt2: bt0 ? { goals: { ll: bt0.model.ll, hit: bt0.model.hit }, blend: btx ? { ll: btx.model.ll, hit: btx.model.hit, w: TM_XW } : null } : null, home: +M.H.toFixed(2), away: +M.A.toFixed(2), perGame: +per.toFixed(3),
     totals: { pts: teams.reduce((s, t) => s + t.pts, 0), proj: Math.round(projTotal), max: 3 * allGames }, teams, backtest: bt,

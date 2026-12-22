@@ -83,7 +83,7 @@ function parseSummary(s) {
   return {
     final: !!st.completed, hasLineup, odds: parseOdds(s), sty: styleOf(stats, shots),
     head: { state: st.state, status: st.shortDetail || st.detail || '', hs: ch ? int(ch.score) : null, as: ca ? int(ca.score) : null, hso: ch ? int(ch.shootoutScore) : null, aso: ca ? int(ca.shootoutScore) : null },
-    detail: { teams, events, stats, venue: s.gameInfo?.venue?.fullName || '', att: s.gameInfo?.attendance || null, shots, acts },
+    detail: { teams, events, stats, venue: s.gameInfo?.venue?.fullName || '', att: s.gameInfo?.attendance || null, shots, acts, sv: SHOT_V },
   };
 }
 async function fetchDetail(env, m) {

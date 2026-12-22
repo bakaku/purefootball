@@ -47,7 +47,7 @@ async function apiFill(env, req) {
       for (const [k, v] of Object.entries(raw)) if (PXMAP[k] && v != null && Number.isFinite(+v)) o[PXMAP[k]] = Number(v);
       return [tid, p, o];
     });
-    const ext = list.length ? extBuild(env, m, list, res) : { state: 2 };
+    const ext = list.length ? extBuild(env, m, list, res, JSON.parse(m.detail)) : { state: 2 };
     if (refill) {
       // stored before v21: keep the old rows unless the new answer is complete; never retry forever
       stmts.push(env.DB.prepare('UPDATE matches SET xv=?, ext_try=? WHERE id=?').bind(ext.state === 1 ? 1 : ext.state === 2 ? 2 : 0, now, m.id));

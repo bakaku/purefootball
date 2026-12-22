@@ -32,7 +32,7 @@ function roleVerdict(c, b, t) {
   return v;
 }
 async function apiRole(env, id) {
-  const m = await env.DB.prepare('SELECT id, league, season, kickoff, completed, home_id, away_id, home_score, away_score, hxg, axg, htib, atib, hpae, apae, htch, atch, hxsp, axsp, hxot, axot, detail, dv FROM matches WHERE id=?').bind(id).first();
+  const m = await env.DB.prepare('SELECT id, league, season, kickoff, completed, home_id, away_id, home_score, away_score, hxg, axg, htib, atib, hpae, apae, htch, atch, hxsp, axsp, hxot, axot, xgest, detail, dv FROM matches WHERE id=?').bind(id).first();
   if (!m) return json({ error: 'not found' }, 404);
   if (!m.completed) return json({ id, ready: false, why: 'notdone' }, 200, 60);
   const ck = 'role1:' + id;
@@ -108,7 +108,7 @@ async function apiRole(env, id) {
   // raw z-scores were only for the verdicts
   for (const p of out) for (const k in p.b) if (p.b[k]) delete p.b[k].zr;
   for (const tid in team) for (const k of ['ttib', 'tpae', 'txg']) if (team[tid][k]) delete team[tid][k].zr;
-  const res = { id, ready: true, season: m.season, team, players: out, shotsOk: !!X, halfOk };
+  const res = { id, ready: true, season: m.season, team, players: out, shotsOk: !!X, halfOk, xgE: m.xgest === 1 ? 1 : 0 };
   await kvSet(env, ck, res);
   return json(res, 200, 60);
 }

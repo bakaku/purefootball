@@ -53,6 +53,10 @@ async function init(env) {
   for (const c of ['hppda REAL', 'appda REAL', 'hpwa INT', 'apwa INT', 'hsib INT', 'asib INT', 'htib INT', 'atib INT', 'hpae INT', 'apae INT', 'htch INT', 'atch INT', 'xv INT', 'tv INT', 'nws INT']) { try { await env.DB.prepare('ALTER TABLE matches ADD COLUMN ' + c).run(); } catch (e) { } }
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS m_xv ON matches(kickoff) WHERE ext=1 AND xv IS NULL").run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS m_tv ON matches(kickoff) WHERE xgst=1 AND tv IS NULL").run();
+  // backup xG: xgest / xe mark numbers we estimated ourselves (see 11_xg_estimate.js)
+  try { await env.DB.prepare('ALTER TABLE matches ADD COLUMN xgest INT').run(); } catch (e) { }
+  try { await env.DB.prepare('ALTER TABLE px ADD COLUMN xe INT').run(); } catch (e) { }
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS m_xge ON matches(kickoff) WHERE hxg IS NULL AND xgest IS NULL AND completed=1 AND detail_state='final'").run();
   ready = true;
 }
 
