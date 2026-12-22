@@ -1202,7 +1202,7 @@ function xgStmt(env, id, h, a) {
   const ni = v => Number.isFinite(+v) && v !== null && v !== '' ? Math.round(+v) : null;
   // box touches / entries only count when both sides have touches (old feeds answer zeros)
   const tk = ni(h.touches) > 0 && ni(a.touches) > 0;
-  return env.DB.prepare('UPDATE matches SET ' + (ok ? 'hxg=?, axg=?, hxsp=?, axsp=?, hxot=?, axot=?, xgest=NULL, xv=CASE WHEN xgest=1 AND ext=1 THEN NULL ELSE xv END' : 'hxg=COALESCE(?, CASE WHEN xgest=1 THEN hxg END), axg=COALESCE(?, CASE WHEN xgest=1 THEN axg END), hxsp=COALESCE(?, CASE WHEN xgest=1 THEN hxsp END), axsp=COALESCE(?, CASE WHEN xgest=1 THEN axsp END), hxot=?, axot=?') + ', xgst=?, htib=?, atib=?, hpae=?, apae=?, htch=?, atch=?, hppda=?, appda=?, hpwa=?, apwa=?, hsib=?, asib=?, tv=? WHERE id=?')
+  return env.DB.prepare('UPDATE matches SET ' + (ok ? 'hxg=?, axg=?, hxsp=?, axsp=?, hxot=?, axot=?, xgest=NULL, xv=CASE WHEN xgest=1 AND ext=1 THEN NULL ELSE xv END' : 'hxg=COALESCE(?, CASE WHEN xgest IN (1,3) THEN hxg END), axg=COALESCE(?, CASE WHEN xgest IN (1,3) THEN axg END), hxsp=COALESCE(?, CASE WHEN xgest IN (1,3) THEN hxsp END), axsp=COALESCE(?, CASE WHEN xgest IN (1,3) THEN axsp END), hxot=?, axot=?') + ', xgst=?, htib=?, atib=?, hpae=?, apae=?, htch=?, atch=?, hppda=?, appda=?, hpwa=?, apwa=?, hsib=?, asib=?, tv=? WHERE id=?')
     .bind(ok ? hx : null, ok ? ax : null, ok ? num(h.expectedGoalsSetPlay) : null, ok ? num(a.expectedGoalsSetPlay) : null, ok ? num(h.expectedGoalsOnTarget) : null, ok ? num(a.expectedGoalsOnTarget) : null, ok ? 1 : 2,
       tk ? ni(h.touchesInOppBox) : null, tk ? ni(a.touchesInOppBox) : null, tk ? ni(h.penAreaEntries) : null, tk ? ni(a.penAreaEntries) : null, tk ? ni(h.touches) : null, tk ? ni(a.touches) : null,
       tk ? num(h.ppda) : null, tk ? num(a.ppda) : null, tk ? ni(h.possWonAtt3rd) : null, tk ? ni(a.possWonAtt3rd) : null, tk ? ni(h.attemptsIbox) : null, tk ? ni(a.attemptsIbox) : null, tk ? 1 : 2, id);
@@ -2241,7 +2241,8 @@ async function apiTactics(env, tid) {
 
 // ---------- backup xG: our own estimate when ESPN has none ----------
 // Shot by shot from the commentary (position, header, penalty, free kick; see shotXg), then added up per team and per player.
-// matches.xgest: NULL = ESPN's xG or not looked at yet, 1 = our estimate, 2 = no usable shot data.
+// matches.xgest: NULL = ESPN's xG or not looked at yet, 1 = our estimate, 2 = no usable shot data,
+// 3 = ESPN's own player xG added up (within 0.02 of its team xG in 89% of 1,054 team-matches), so not marked as an estimate.
 // px.xe: NULL = ESPN's row, 1 = ESPN's row with our xG, 2 = a row that only holds our xG (no touches, passes ...).
 const XGE_WAIT = 8 * HOUR; // after kickoff: gives the hourly fill about six hours to bring ESPN's number first
 const XGE_RETRY = 7 * DAY; // ESPN is asked again once a day this long, so a short outage heals itself
@@ -2286,8 +2287,14 @@ function estimatePx(detail, rows) {
 }
 async function tickXgEst(env, now) {
   const cur = seasonStart(curSeason(new Date(now)));
-  if (new Date(now).getUTCHours() === 5 && new Date(now).getUTCMinutes() === 11)
-    await env.DB.prepare('UPDATE matches SET xgst=NULL, xgfail=0 WHERE xgest=1 AND xgst IN (2,3) AND kickoff>=?').bind(iso(now - XGE_RETRY)).run();
+  const daily = new Date(now).getUTCHours() === 5 && new Date(now).getUTCMinutes() === 11, first = !(await kvGet(env, 'xgsum:1'));
+  // estimated, but ESPN's player xG is there (or came later): work the match out again from those
+  if (daily || first) {
+    await env.DB.prepare('UPDATE matches SET hxg=NULL, axg=NULL, hxsp=NULL, axsp=NULL, xgest=NULL WHERE xgest=1 AND kickoff>=? AND EXISTS (SELECT 1 FROM pstats p JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE p.match_id=matches.id AND x.xg>0 AND x.xe IS NULL)')
+      .bind(first ? cur : iso(now - XGE_RETRY)).run();
+    if (first) await kvSet(env, 'xgsum:1', { at: now });
+  }
+  if (daily) await env.DB.prepare('UPDATE matches SET xgst=NULL, xgfail=0 WHERE xgest IN (1,3) AND xgst IN (2,3) AND kickoff>=?').bind(iso(now - XGE_RETRY)).run();
   const q = (await env.DB.prepare(`SELECT id, league, season, kickoff, ext, detail FROM matches WHERE completed=1 AND hxg IS NULL AND xgest IS NULL AND detail_state='final'
     AND kickoff>=? AND (kickoff<? OR (xgst IN (2,3) AND kickoff<?)) ORDER BY kickoff DESC LIMIT 4`).bind(cur, iso(now - XGE_WAIT), iso(now - 3 * HOUR)).all()).results || [];
   const stmts = [];
@@ -2295,13 +2302,22 @@ async function tickXgEst(env, now) {
     let d = m.detail ? JSON.parse(m.detail) : null;
     // stored before the parser kept passers and shot details: read the summary once more (1 request)
     if (d && !(d.sv >= 1)) { try { d = (await refreshDetail(env, m))?.detail || d; } catch (e) { /* use what we have */ } }
-    const e = estimateXg(d);
+    const e = estimateXg(d), list = extList(d);
+    // ESPN sometimes leaves out the team xG but has every shooter's: their sum is ESPN's team number
+    const px = {};
+    if (list.length) for (const r of (await env.DB.prepare('SELECT player_id, xg FROM px WHERE match_id=? AND xe IS NULL AND player_id IN (' + list.map(([, p]) => lit(p.id)).join(',') + ')').bind(m.id).all()).results || []) px[r.player_id] = r.xg;
+    const has = Object.values(px).some(x => x > 0);
+    if (has && list.every(([, p]) => !(p.s?.shots > 0) || px[p.id] != null)) {
+      const t = [0, 0]; for (const [tid, p] of list) t[sideOf(d, tid)] += px[p.id] || 0;
+      const sp = i => e ? Math.min(e.sp[i], +t[i].toFixed(3)) : null;
+      stmts.push(env.DB.prepare('UPDATE matches SET hxg=?, axg=?, hxsp=?, axsp=?, xgest=3 WHERE id=? AND hxg IS NULL').bind(+t[0].toFixed(3), +t[1].toFixed(3), sp(0), sp(1), m.id));
+      continue;
+    }
     if (!e) { stmts.push(env.DB.prepare('UPDATE matches SET xgest=2 WHERE id=?').bind(m.id)); continue; }
     stmts.push(env.DB.prepare('UPDATE matches SET hxg=?, axg=?, hxsp=?, axsp=?, xgest=1 WHERE id=? AND hxg IS NULL').bind(e.t[0], e.t[1], e.sp[0], e.sp[1], m.id));
     // player rows: leave them alone when ESPN did give player xG; otherwise fill ours in (xe 1) or add xG-only rows (xe 2)
-    const has = await env.DB.prepare('SELECT MAX(xg) x FROM px WHERE match_id=? AND player_id IN (' + (extList(d).map(([, p]) => lit(p.id)).join(',') || 'NULL') + ')').bind(m.id).first();
-    if (has && has.x > 0) continue;
-    const rows = extList(d).map(([tid, p]) => '(' + [p.id, m.id, m.season, tid, m.kickoff, p.pos === 'SUB' ? null : (p.pos || null), p.s?.mins || 0, p.s?.shots === 0 ? 0 : e.of(sideOf(d, tid), p.name), e.xa(sideOf(d, tid), p.name), 2].map(lit).join(',') + ')');
+    if (has) continue;
+    const rows = list.map(([tid, p]) => '(' + [p.id, m.id, m.season, tid, m.kickoff, p.pos === 'SUB' ? null : (p.pos || null), p.s?.mins || 0, p.s?.shots === 0 ? 0 : e.of(sideOf(d, tid), p.name), e.xa(sideOf(d, tid), p.name), 2].map(lit).join(',') + ')');
     if (rows.length) stmts.push(env.DB.prepare('INSERT INTO px(player_id, match_id, season, team_id, kickoff, pos, mins, xg, xa, xe) VALUES ' + rows.join(',')
       + ' ON CONFLICT(player_id, match_id) DO UPDATE SET xg=excluded.xg, xa=CASE WHEN px.xa>0 THEN px.xa ELSE COALESCE(excluded.xa, px.xa) END, xe=COALESCE(px.xe, 1)'));
   }
