@@ -63,8 +63,6 @@ Where every shot was taken. Bigger circles are better chances; filled circles ar
 
 The table lists each shot's minute, player, type (header, set piece, …), result and xG.
 
-When ESPN gives no xG for a match, the app estimates it from shot positions and commentary and marks it with ≈. On 370 matches held out from calibration, the team estimates had a 0.94 correlation with ESPN's and were 0.24 goals off on average; estimated xA is rougher (0.79).
-
 <br clear="right">
 
 ### Role analysis: how was this game different for each player?

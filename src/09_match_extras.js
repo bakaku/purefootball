@@ -154,28 +154,43 @@ async function tickRefresh(env, now) {
 
 // ---------- per-match player rating (0-10 scale, 6.0 = neutral) ----------
 // Weights hand-set, then scaled so 2026/27 starters average ~6.8 with sd ~0.7 in every position group.
-function matchRating(r, grp) {
+// Every term of the rating, by theme, before scaling. matchRating() adds them up; the verdict page uses the same terms to say why.
+function ratingParts(r, grp) {
   const n = v => +v || 0, mins = n(r.mins);
   if (mins < 10) return null;
   const f = Math.min(1, mins / 90), home = r.team_id === r.home_id;
   const gf = home ? r.home_score : r.away_score, ga = home ? r.away_score : r.home_score;
   if (gf == null || ga == null) return null;
-  let s = 6 + (gf > ga ? 0.3 : gf < ga ? -0.3 : 0) * f;
-  s += n(r.goals) * (grp === 'FWD' ? 0.9 : grp === 'MID' ? 1.0 : 1.1) + n(r.assists) * 0.65 - n(r.og) * 0.8 - 0.3 * n(r.yc) - 1.5 * n(r.rc);
-  const off = Math.max(0, n(r.shots) - n(r.sot)), hasx = r.hasx ?? (r.xg != null);
+  const off = Math.max(0, n(r.shots) - n(r.sot)), hasx = r.hasx ?? (r.xg != null), back = grp === 'GK' || grp === 'DEF';
+  const p = {
+    result: (gf > ga ? 0.3 : gf < ga ? -0.3 : 0) * f,
+    goals: n(r.goals) * (grp === 'FWD' ? 0.9 : grp === 'MID' ? 1.0 : 1.1), assists: n(r.assists) * 0.65,
+    og: -0.8 * n(r.og), cards: -0.3 * n(r.yc) - 1.5 * n(r.rc),
+    shots: 0, create: 0, dribble: 0, pass: 0, defend: 0, duels: 0, lost: 0, keep: 0,
+    base: (grp === 'GK' ? 0.3 : 0) + (grp === 'FWD' ? 0.15 : 0),
+    back: back ? (ga === 0 && mins >= 60 ? (grp === 'GK' ? 0.5 : 0.4) : -0.15 * ga * f) : 0,
+  };
   if (hasx) {
-    s += 0.7 * n(r.xg) + 0.7 * n(r.xa) + 0.12 * n(r.kp) + 0.15 * n(r.bcc) + 0.08 * n(r.sot) - 0.03 * off + 0.15 * n(r.drb) - 0.04 * (n(r.drt) - n(r.drb))
-      + 0.03 * n(r.prog) + 0.015 * n(r.ft3) + 0.006 * n(r.pasa) - 0.03 * (n(r.pas) - n(r.pasa))
-      + 0.15 * n(r.tkw) + 0.05 * (n(r.tk) - n(r.tkw)) + 0.15 * n(r.itc) + 0.03 * n(r.rec) + (grp === 'DEF' || grp === 'GK' ? 0.06 : 0.04) * n(r.clr) + 0.2 * n(r.blk)
-      + 0.04 * n(r.dw) - 0.04 * n(r.dl) + 0.05 * n(r.aw) - 0.03 * n(r.al) - 0.06 * n(r.tov);
-    if (grp === 'GK') s += 0.6 * n(r.gp);
-  } else s += 0.15 * n(r.sot) - 0.03 * off;
-  if (grp === 'GK') s += 0.18 * n(r.saves) + 0.3;
-  if (grp === 'FWD') s += 0.15;
-  if (grp === 'GK' || grp === 'DEF') { if (ga === 0 && mins >= 60) s += grp === 'GK' ? 0.5 : 0.4; else s -= 0.15 * ga * f; }
-  s = 6 + 0.7 * (s - 6);
+    p.shots = 0.7 * n(r.xg) + 0.08 * n(r.sot) - 0.03 * off;
+    p.create = 0.7 * n(r.xa) + 0.12 * n(r.kp) + 0.15 * n(r.bcc);
+    p.dribble = 0.15 * n(r.drb) - 0.04 * (n(r.drt) - n(r.drb)) + 0.03 * n(r.prog);
+    p.pass = 0.015 * n(r.ft3) + 0.006 * n(r.pasa) - 0.03 * (n(r.pas) - n(r.pasa));
+    p.defend = 0.15 * n(r.tkw) + 0.05 * (n(r.tk) - n(r.tkw)) + 0.15 * n(r.itc) + 0.03 * n(r.rec) + (back ? 0.06 : 0.04) * n(r.clr) + 0.2 * n(r.blk);
+    p.duels = 0.04 * n(r.dw) - 0.04 * n(r.dl) + 0.05 * n(r.aw) - 0.03 * n(r.al);
+    p.lost = -0.06 * n(r.tov);
+    if (grp === 'GK') p.keep = 0.6 * n(r.gp);
+  } else p.shots = 0.15 * n(r.sot) - 0.03 * off;
+  if (grp === 'GK') p.keep += 0.18 * n(r.saves);
+  return p;
+}
+function ratingScale(sum) {
+  let s = 6 + 0.7 * sum;
   if (s > 8.5) s = 8.5 + (s - 8.5) * 0.6;
   return Math.round(clamp(s, 3, 10) * 10) / 10;
+}
+function matchRating(r, grp) {
+  const p = ratingParts(r, grp);
+  return p && ratingScale(Object.values(p).reduce((a, b) => a + b, 0));
 }
 const PX_SEL = 'x.player_id IS NOT NULL AND COALESCE(x.xe,0)<2 hasx, x.xe, ' + PXM.map(k => 'x.' + k).join(', ');
 // most-played position per player (subs have no position in the match feed)
@@ -325,11 +340,11 @@ async function apiStyle(env, league) {
 // ---------- UEFA league-phase simulation inputs ----------
 const UEFA_KEYS = ['uefa.champions', 'uefa.europa', 'uefa.europa.conf'];
 async function apiCupSim(env, league) {
-  const cs = curSeason(), ck = 'cs1:' + league;
+  const cs = curSeason(), ck = 'cs2:' + league;
   const c = await kvGet(env, ck, 30 * MIN);
   if (c) return c;
   // strength from every UEFA match of this season (all three cups) plus last season's at weight 0.4
-  const all = (await env.DB.prepare("SELECT id, league, season, stage, kickoff, completed, home_id, home_name, away_id, away_name, home_score hg, away_score ag, hxg, axg, xgest FROM matches WHERE league LIKE 'uefa.%' AND season>=? ORDER BY kickoff").bind(cs - 1).all()).results || [];
+  const all = (await env.DB.prepare("SELECT id, league, season, stage, kickoff, completed, home_id, home_name, away_id, away_name, home_score hg, away_score ag, home_so, away_so, leg, hxg, axg, xgest FROM matches WHERE league LIKE 'uefa.%' AND season>=? ORDER BY kickoff").bind(cs - 1).all()).results || [];
   const fitMs = [];
   for (const m of all) {
     if (!m.completed || m.hg == null || m.ag == null) continue;
@@ -354,8 +369,11 @@ async function apiCupSim(env, league) {
   }
   const str = {};
   for (const id of Object.keys(T)) { const x = M.T[id]; str[id] = [x ? +x.att.toFixed(3) : 1, x ? +x.def.toFixed(3) : 1, x ? x.n : 0]; }
-  const ko = all.filter(m => m.league === league && m.season === cs && m.stage !== 'league-phase').length;
-  const out = { league, season: cs, H: +M.H.toFixed(3), A: +M.A.toFixed(3), teams: Object.values(T), left, str, played: phase.length - left.length, total: phase.length, ko, fitN: fitMs.length, xgE: all.filter(m => m.completed && m.hxg != null && m.xgest === 1).length };
+  // knockout fixtures between known teams (ESPN lists later rounds with placeholder sides): [stage, leg, home, away, done, hg, ag, home pens, away pens]
+  const kom = all.filter(m => m.league === league && m.season === cs && KO.includes(m.stage));
+  const ko = kom.length;
+  const km = kom.filter(m => T[m.home_id] && T[m.away_id]).map(m => { const d = m.completed && m.hg != null && m.ag != null; return [m.stage, m.leg || null, m.home_id, m.away_id, d ? 1 : 0, d ? m.hg : null, d ? m.ag : null, d ? m.home_so : null, d ? m.away_so : null, String(m.id), m.kickoff]; });
+  const out = { league, season: cs, H: +M.H.toFixed(3), A: +M.A.toFixed(3), teams: Object.values(T), left, str, played: phase.length - left.length, total: phase.length, ko, km, fitN: fitMs.length, xgE: all.filter(m => m.completed && m.hxg != null && m.xgest === 1).length };
   await kvSet(env, ck, out);
   return out;
 }

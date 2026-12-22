@@ -171,6 +171,14 @@ async function apiPreview(env, id) {
   if (!m.completed && !String(m.league).startsWith('uefa.') && leagueOk(m.league)) {
     try { const f = ((await apiTeamRating(env, m.league)).fix || []).find(x => x[0] === String(m.id)); if (f) prob = { w: f[3], d: f[4], l: +Math.max(0, 1 - f[3] - f[4]).toFixed(3) }; } catch (e) { /* optional */ }
   }
+  // cups: the UEFA strength model behind the cup simulation (no home edge in the final)
+  if (!m.completed && UEFA_KEYS.includes(m.league)) {
+    try {
+      const C = await apiCupSim(env, m.league), h = C.str[m.home_id], a = C.str[m.away_id];
+      if (h && a) { const fin = m.stage === 'final', av = (C.H + C.A) / 2, ph = tmPois((fin ? av : C.H) * h[0] * a[1]), pa = tmPois((fin ? av : C.A) * a[0] * h[1]); let w = 0, d = 0, l = 0;
+        ph.forEach((x, i) => pa.forEach((y, j) => { if (i > j) w += x * y; else if (i === j) d += x * y; else l += x * y; })); const s = w + d + l; prob = { w: +(w / s).toFixed(3), d: +(d / s).toFixed(3), l: +(l / s).toFixed(3), cup: 1 }; }
+    } catch (e) { /* optional */ }
+  }
   return json({ match: m, home, away, h2h, table, prob }, 200, 300);
 }
 async function apiFollow(env, u) {
