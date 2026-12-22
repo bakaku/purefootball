@@ -4,6 +4,7 @@
 
 Todas las capturas son de la web real (diciembre de 2026, tamaño móvil). Cada página se puede cambiar entre chino, inglés y español con 中 / EN / ES en la esquina superior derecha.
 
+- [Conclusiones](#conclusiones): quién jugó mejor y peor, quién ganará el título y los próximos partidos: primero la conclusión, luego los motivos
 - [Partidos](#partidos): partidos del día, previas, página del partido, evolución del xG, mapa de tiros, análisis de funciones, duelo táctico
 - [Ligas](#ligas): clasificaciones, nivel de los equipos, por qué los puntos no cuadran con el nivel, dificultad del calendario restante
 - [Equipos](#equipos): evolución del nivel, estilo, táctica de la temporada con comparación antes/después
@@ -12,6 +13,38 @@ Todas las capturas son de la web real (diciembre de 2026, tamaño móvil). Cada 
 - [Otros](#otros): historial de predicciones, equipos seguidos y suscripción al calendario
 
 ---
+
+## Conclusiones
+
+### Primero la conclusión
+
+<img src="images/es/00a_verdict_home.jpg" width="300" align="right">
+
+La pestaña «💡 Conclusión» convierte los números en frases sencillas: quién ganará cada una de las ocho competiciones, quién es favorito en los próximos partidos y quién destacó en los últimos.
+
+Toca cualquier línea para ver los motivos.
+
+<br clear="right">
+
+### Quién ganará la liga y por qué
+
+<img src="images/es/00b_verdict_league.jpg" width="300" align="right">
+
+Las probabilidades de título salen de simular 10.000 veces los partidos restantes según el nivel de cada equipo. Debajo están los motivos: puntos actuales, ataque y defensa, puntos previstos y el riesgo (por ejemplo, puntos que deben algo a la suerte).
+
+El resumen de la liga dice a quién favorece la tabla, quién está infravalorado, quién tiene el calendario más duro y quién tiene más riesgo de descender.
+
+<br clear="right">
+
+### MVP, SVP y el eslabón débil
+
+<img src="images/es/00c_verdict_match.jpg" width="300" align="right">
+
+El MVP es el jugador mejor valorado del equipo ganador y el SVP el del perdedor. En un empate son el mejor valorado del partido y el mejor del otro equipo. Cada uno viene con los datos que lo explican.
+
+El eslabón débil solo se elige en un equipo que no ganó y por problemas individuales concretos: una roja, un gol en propia puerta, ocasiones falladas o balones perdidos. Si no los hay, la página lo dice. Los datos no ven los movimientos ni la colocación defensiva, así que es solo orientativo.
+
+<br clear="right">
 
 ## Partidos
 

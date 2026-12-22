@@ -4,6 +4,7 @@
 
 All screenshots are from the live site (13 December 2026, phone size). Every page can be switched between Chinese, English and Spanish with 中 / EN / ES in the top-right corner.
 
+- [Verdicts](#verdicts): who played best and worst, who will win the title, who should win next: the conclusion first, then the reasons
 - [Matches](#matches): daily fixtures, previews, match pages, xG timeline, shot map, role analysis, tactical match-up
 - [Leagues](#leagues): tables, team strength, why points differ from strength, remaining schedule difficulty
 - [Teams](#teams): strength trend, team style, season tactics with before/after comparison
@@ -12,6 +13,38 @@ All screenshots are from the live site (13 December 2026, phone size). Every pag
 - [Other](#other): prediction record, followed teams and calendar subscription
 
 ---
+
+## Verdicts
+
+### The conclusion first
+
+<img src="images/en/00a_verdict_home.jpg" width="300" align="right">
+
+The "💡 Verdict" tab turns the numbers into plain sentences: who should win each of the eight competitions, who is favoured in the next matches, and who stood out in the latest ones.
+
+Tap any line to see the reasons.
+
+<br clear="right">
+
+### Who will win the league, and why
+
+<img src="images/en/00b_verdict_league.jpg" width="300" align="right">
+
+Title odds come from simulating the remaining fixtures 10,000 times from team strength. The reasons are listed below: current points, attack and defence, projected total, and the risk (for example, points that owe something to luck).
+
+The league summary says who is flattered by the table, who is underrated, who has the hardest run-in and who is most likely to go down.
+
+<br clear="right">
+
+### MVP, SVP and weakest link
+
+<img src="images/en/00c_verdict_match.jpg" width="300" align="right">
+
+The MVP is the top-rated player on the winning side and the SVP the top-rated player on the losing side. In a draw they are the top-rated player overall and the best of the other side. Each comes with the match data behind it.
+
+The weakest link is only picked from a side that did not win, and only for concrete individual problems such as a red card, an own goal, wasted chances or lost balls. If there are none, the page says so. The data cannot see movement or defensive positioning, so treat it as a guide.
+
+<br clear="right">
 
 ## Matches
 
