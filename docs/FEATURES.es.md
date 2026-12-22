@@ -63,6 +63,8 @@ Desde dónde se hizo cada tiro. Los círculos más grandes son mejores ocasiones
 
 La tabla muestra el minuto, el jugador, el tipo (cabezazo, balón parado…), el resultado y el xG de cada tiro.
 
+Si ESPN no da el xG de un partido, la app lo estima a partir de la posición de los tiros y la narración, y lo marca con ≈. En 370 partidos no usados para calibrar, la correlación por equipo con ESPN fue de 0,94 y la diferencia media de 0,24 goles; la xA estimada es menos precisa (0,79).
+
 <br clear="right">
 
 ### Análisis de funciones: ¿qué tuvo de distinto este partido para cada jugador?
