@@ -15,7 +15,7 @@ Toda la app es un único Cloudflare Worker con una base de datos D1. Funciona co
 En el **[recorrido por las funciones](docs/FEATURES.es.md)** hay una captura y una explicación de cada una.
 
 **Conclusiones**
-- Conclusiones sencillas con los datos que las explican: MVP, SVP y eslabón débil de cada partido, predicción de campeón en ligas y copas de la UEFA, y quién debería ganar los próximos partidos
+- Conclusiones sencillas con los datos que las explican: mejores y peores de cada partido, de quién depende el ataque, quién está sancionado o ausente, predicción de campeón en ligas y copas de la UEFA, y quién debería ganar los próximos partidos
 
 **Partidos**
 - Calendario, resultados, clasificaciones y cuadros de eliminatorias de la UEFA

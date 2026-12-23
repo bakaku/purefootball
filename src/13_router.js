@@ -15,8 +15,10 @@ async function handle(req, env, ctx) {
     if (p === '/api/style') { const l = u.searchParams.get('league'); return leagueOk(l) && !l.startsWith('uefa.') ? json(await apiStyle(env, l), 200, 300) : json({ error: 'league' }, 400); }
     if (p === '/api/cupsim') { const l = u.searchParams.get('league'); return UEFA_KEYS.includes(l) ? json(await apiCupSim(env, l), 200, 300) : json({ error: 'league' }, 400); }
     if (p === '/api/standings') { const l = u.searchParams.get('league'); return leagueOk(l) ? json(await apiStandings(env, l), 200, 300) : json({ error: 'league' }, 400); }
+    if (p === '/api/avail') return await apiAvail(env, u);
     if (p === '/api/verdicts') return await apiVerdicts(env, u);
     let m;
+    if ((m = p.match(/^\/api\/keymen\/(\d+)$/))) return await apiKeymen(env, m[1], u);
     if ((m = p.match(/^\/api\/verdict\/(\d+)$/))) return await apiVerdict(env, m[1]);
     if ((m = p.match(/^\/api\/match\/(\d+)$/))) return await apiMatch(env, m[1]);
     if ((m = p.match(/^\/api\/role\/(\d+)$/))) return await apiRole(env, m[1]);

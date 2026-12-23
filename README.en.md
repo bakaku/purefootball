@@ -15,7 +15,7 @@ The whole app is one Cloudflare Worker and one D1 database. It runs on the free 
 See the **[feature tour](docs/FEATURES.en.md)** for a screenshot and explanation of each one.
 
 **Verdicts**
-- Plain-language conclusions with the data behind them: MVP, SVP and weakest link for each match, title predictions for leagues and UEFA cups, and who should win next
+- Plain-language conclusions with the data behind them: best and worst players of each match, who an attack depends on, who is banned or missing, title predictions for leagues and UEFA cups, and who should win next
 
 **Matches**
 - Fixtures, results, league tables and UEFA knockout brackets

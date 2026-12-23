@@ -36,15 +36,25 @@ El resumen de la liga dice a quién favorece la tabla, quién está infravalorad
 
 <br clear="right">
 
-### MVP, SVP y el eslabón débil
+### El mejor del partido, el mejor de cada equipo y el peor
 
 <img src="images/es/00c_verdict_match.jpg" width="300" align="right">
 
-El MVP es el jugador mejor valorado del equipo ganador y el SVP el del perdedor. En un empate son el mejor valorado del partido y el mejor del otro equipo. Cada uno viene con los datos que lo explican.
+El mejor del partido es el jugador con la nota más alta, gane o pierda; el mejor valorado del otro equipo es el mejor de su equipo. El peor es alguien con errores concretos (una roja, un gol en propia puerta, ocasiones falladas, balones perdidos) o, si no lo hay, el titular con la nota más baja.
 
-El eslabón débil solo se elige en un equipo que no ganó y por problemas individuales concretos: una roja, un gol en propia puerta, ocasiones falladas o balones perdidos. Si no los hay, la página lo dice. Los datos no ven los movimientos ni la colocación defensiva, así que es solo orientativo.
+También hay 23 etiquetas que usan los aficionados, como gol decisivo en el último minuto, revulsivo o muro defensivo, siempre con datos del partido. Los datos no ven los movimientos ni la colocación defensiva, así que es solo orientativo.
 
 <br clear="right">
+
+### Quién gana el próximo partido y quién puede faltar
+
+Cada pronóstico dice claramente victoria, empate o derrota, y después con cuánta confianza. La página muestra:
+
+- **De quién depende el ataque**: en qué parte de las ocasiones participa cada jugador clave. Si lo desmarcas, se recalculan las probabilidades.
+- **Quién puede faltar**: sanciones calculadas con el registro de tarjetas y las reglas de cada liga, más los titulares que llevan tiempo sin jugar; ya están incluidos en las probabilidades.
+- **Quién está a una amarilla de la sanción.**
+
+La fuente de datos no tiene lista de lesionados, así que la página dice que las lesiones son desconocidas, en lugar de suponer que todos están sanos. Cuando salen las alineaciones se usan las reales. Solo se cuenta el efecto en el ataque.
 
 ## Partidos
 

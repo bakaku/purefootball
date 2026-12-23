@@ -185,7 +185,9 @@ async function apiPreview(env, id) {
   // who each attack depends on (for the "what if he does not start" part of the page)
   let atk = null;
   if (lam) try {
-    const [h, a] = await Promise.all([attackOf(env, m.home_id), attackOf(env, m.away_id)]);
+    const [h, a, nx] = await Promise.all([attackOf(env, m.home_id, m.league), attackOf(env, m.away_id, m.league), nextFor(env, [m])]);
+    for (const [T, id] of [[h, m.home_id], [a, m.away_id]]) if (T && nx[id + ':' + m.league] !== m.id) { T.av = []; T.far = 1; }
+    for (const T of [h, a]) if (T) delete T.who;
     if (h || a) atk = { h, a, att, lam: lam.map(x => +x.toFixed(3)), b: AT_B, base: AT_BASE };
   } catch (e) { /* optional */ }
   return json({ match: m, home, away, h2h, table, prob, atk }, 200, 300);

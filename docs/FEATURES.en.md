@@ -36,15 +36,25 @@ The league summary says who is flattered by the table, who is underrated, who ha
 
 <br clear="right">
 
-### MVP, SVP and weakest link
+### Player of the match, best of each side, worst on the pitch
 
 <img src="images/en/00c_verdict_match.jpg" width="300" align="right">
 
-The MVP is the top-rated player on the winning side and the SVP the top-rated player on the losing side. In a draw they are the top-rated player overall and the best of the other side. Each comes with the match data behind it.
+The player of the match has the highest rating on the pitch, win or lose; the top-rated player of the other side is that team's best. The worst on the pitch is someone with concrete errors (a red card, an own goal, wasted chances, lost balls) or, if there is nobody like that, the lowest-rated regular.
 
-The weakest link is only picked from a side that did not win, and only for concrete individual problems such as a red card, an own goal, wasted chances or lost balls. If there are none, the page says so. The data cannot see movement or defensive positioning, so treat it as a guide.
+There are also 23 labels fans use, such as late winner, super sub, defensive wall and anonymous, each backed by match data. The data cannot see movement or defensive positioning, so treat it as a guide.
 
 <br clear="right">
+
+### Who wins next, and who may be missing
+
+Every forecast names a win, a draw or a loss, followed by how confident it is. The page lists:
+
+- **Who the attack depends on**: each key player's share of the team's chances. Untick him and the odds are worked out again.
+- **Who may be missing**: bans worked out from card records and league rules, plus regulars who have not appeared lately, already included in the odds.
+- **Who is one yellow card from a ban.**
+
+The data source has no injury list, so the page says injuries are unknown instead of assuming everyone is fit. Announced line-ups are used once they are out. Only the effect on attack is counted.
 
 ## Matches
 
