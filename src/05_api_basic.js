@@ -186,7 +186,7 @@ async function apiPreview(env, id) {
   let atk = null;
   if (lam) try {
     const [h, a, nx] = await Promise.all([attackOf(env, m.home_id, m.league), attackOf(env, m.away_id, m.league), nextFor(env, [m])]);
-    for (const [T, id] of [[h, m.home_id], [a, m.away_id]]) if (T && nx[id + ':' + m.league] !== m.id) { T.av = []; T.far = 1; }
+    for (const [T, id] of [[h, m.home_id], [a, m.away_id]]) if (T && nx[id + ':' + m.league] !== m.id) { T.av = []; T.far = 1; } else if (T) T.av = forDay(T.av, m.kickoff);
     for (const T of [h, a]) if (T) delete T.who;
     if (h || a) atk = { h, a, att, lam: lam.map(x => +x.toFixed(3)), b: AT_B, base: AT_BASE };
   } catch (e) { /* optional */ }

@@ -43,7 +43,8 @@ function attackShare(rows, up) {
   return { n, over: +over.toFixed(2), usual: +usual.toFixed(3), pl, all, rates: Object.fromEntries(L.filter(p => p.m >= 90).map(p => [p.id, +p.rate.toFixed(3)])) };
 }
 // ---------- who is likely to miss the next match ----------
-// ESPN has no injury list for football, so this uses what the match records do show, checked on this season's matches so far:
+// ESPN has no injury list for football. For Premier League clubs one comes from 08c_injuries.js; everywhere else this uses
+// what the match records do show, checked on this season's matches so far:
 //   sent off in the last match of the same competition: 132 of 134 missed the next one;
 //   yellow-card bans (Premier League, Bundesliga, Serie A): 21 of 21 missed the next one; LaLiga 18 of 23 (some cards are rescinded);
 //   regulars who did not appear in the last two matches: 21% started the next one, after three or more 10%.
@@ -55,7 +56,8 @@ const YC_RULE = {
 };
 const ycRule = lg => YC_RULE[lg] || (String(lg).startsWith('uefa.') ? y => y >= 4 && y % 2 === 0 : null);
 // rows: this season's player rows of one team (all competitions), league: the competition of the next match
-function availability(rows, league, all) {
+// inj: published injuries of this club by player id, or null when there is no list for it
+function availability(rows, league, all, inj) {
   const games = {}, by = {};
   for (const r of rows) { games[r.match_id] ??= { id: r.match_id, k: r.kickoff, lg: r.league }; ((by[r.player_id] ??= { name: r.name, g: {} }).g)[r.match_id] = r; }
   const gs = Object.values(games).sort((a, b) => a.k < b.k ? -1 : a.k > b.k ? 1 : a.id < b.id ? -1 : 1), lgs = gs.filter(g => g.lg === league), rule = ycRule(league), out = [];
@@ -64,12 +66,15 @@ function availability(rows, league, all) {
     lgs.forEach((g, i) => { const r = P.g[g.id]; trig = 0; if (r && r.yc && !r.rc) { y++; if (rule && rule(y, i + 1)) trig = y; } });
     const last = lgs.length ? P.g[lgs[lgs.length - 1].id] : null, c = all && all[id];
     const x = { id, name: P.name };
+    const e = inj && inj[id];
     if (last && last.rc) x.why = 'red';
     else if (trig) { x.why = 'yellow'; x.n = trig; if (league === 'fra.1') x.soft = 1; }
+    else if (e && e.st === 's' && league === 'eng.1') { x.why = 'ban'; x.back = e.back; }
+    else if (e && e.st !== 's') { x.why = 'inj'; x.what = e.what; x.ch = e.ch; x.back = e.back; if (e.ch >= 50) x.soft = 1; }
     else {
       let miss = 0; while (miss < gs.length && !P.g[gs[gs.length - 1 - miss].id]) miss++;
       const before = gs.slice(0, gs.length - miss), st = before.filter(g => P.g[g.id]?.starter).length;
-      if (miss >= 2 && before.length >= 4 && st / before.length >= 0.6) { x.why = 'absent'; x.n = miss; }
+      if (miss >= 2 && before.length >= 4 && st / before.length >= 0.6) { x.why = 'absent'; x.n = miss; if (inj) x.fit = 1; }
       else if (rule && rule(y + 1, lgs.length + 1) && st / Math.max(1, before.length) >= 0.3) { x.why = 'risk'; x.n = y; }
     }
     if (!x.why) continue;
@@ -78,9 +83,11 @@ function availability(rows, league, all) {
     if (x.why !== 'risk' && !c) continue;
     out.push(x);
   }
-  const ord = { red: 0, yellow: 1, absent: 2, risk: 3 };
-  return out.sort((a, b) => ord[a.why] - ord[b.why] || (b.sh || 0) - (a.sh || 0) || (a.id < b.id ? -1 : 1)).slice(0, 12);
+  const ord = { red: 0, ban: 0, yellow: 1, inj: 2, absent: 3, risk: 4 };
+  return out.sort((a, b) => ord[a.why] - ord[b.why] || (b.sh || 0) - (a.sh || 0) || (a.id < b.id ? -1 : 1)).slice(0, 14);
 }
+// someone expected back by the day of the match is a doubt, not an absentee
+const forDay = (av, kickoff) => av.map(x => x.back && x.back <= String(kickoff).slice(0, 10) ? { ...x, soft: 1, due: 1 } : x);
 // who does most of the pressing, creating and so on: the top two per theme with their share of the team's total
 const WHO = { create: ['kp'], box: ['tib'], press: ['pwa'], win: ['tkw', 'itc'] };
 function teamWho(rows) {
@@ -103,16 +110,21 @@ async function nextFor(env, ms) {
   return out;
 }
 async function attackOf(env, team, league) {
-  const k = 'atk2:' + team + ':' + league, c0 = await kvGet(env, k, 3 * HOUR);
+  const k = 'atk3:' + team + ':' + league, c0 = await kvGet(env, k, 3 * HOUR);
   if (c0) return c0.none ? null : c0;
-  const rows = (await env.DB.prepare('SELECT p.match_id, p.player_id, p.name, p.pos, p.starter, p.mins, p.goals, p.assists, p.yc, p.rc, p.league, p.kickoff, x.xg, x.xa, x.kp, x.tib, x.pwa, x.tkw, x.itc FROM pstats p LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE p.team_id=? AND p.kickoff>=? AND p.mins>0')
+  const rows = (await env.DB.prepare('SELECT p.match_id, p.player_id, p.name, p.tname, p.pos, p.starter, p.mins, p.goals, p.assists, p.yc, p.rc, p.league, p.kickoff, x.xg, x.xa, x.kp, x.tib, x.pwa, x.tkw, x.itc FROM pstats p LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE p.team_id=? AND p.kickoff>=? AND p.mins>0')
     .bind(String(team), iso(Date.UTC(curSeason(), 6, 1))).all()).results || [];
   // usual position by minutes this season (a substitute's row has none)
   const c = {}, up = {};
   for (const r of rows) if (r.pos) { const q = c[r.player_id] ??= {}; q[r.pos] = (q[r.pos] || 0) + (+r.mins || 0); }
   for (const id in c) up[id] = Object.keys(c[id]).sort((a, b) => c[id][b] - c[id][a] || (a < b ? -1 : 1))[0];
   const out = attackShare(rows, up);
-  if (out) { out.av = availability(rows, league, out.all); out.who = teamWho(rows); delete out.all; }
+  if (out) {
+    const last = rows.reduce((a, r) => r.kickoff > a.kickoff ? r : a), names = [...new Map(rows.map(r => [r.player_id, r.name]))].map(([id, name]) => ({ id, name }));
+    const inj = injuriesFor(await kvGet(env, 'inj1', INJ_FRESH), last.tname || '', names);
+    if (inj) out.inj = 1;
+    out.av = availability(rows, league, out.all, inj); out.who = teamWho(rows); delete out.all;
+  }
   await kvSet(env, k, out || { none: 1 });
   return out;
 }
@@ -123,7 +135,9 @@ async function apiKeymen(env, id, u) {
   const lg = u.searchParams.get('league') || '';
   if (!leagueOk(lg)) return json({ error: 'league' }, 400, 0);
   const T = await attackOf(env, id, lg);
-  return json(T ? { n: T.n, over: T.over, pl: T.pl, av: T.av, who: T.who } : { pl: [], av: [] }, 200, 600);
+  const n = T && T.av.some(x => x.back) && await env.DB.prepare('SELECT kickoff FROM matches WHERE league=? AND completed=0 AND kickoff>=? AND (home_id=? OR away_id=?) ORDER BY kickoff LIMIT 1').bind(lg, iso(Date.now() - 6 * HOUR), id, id).first();
+  if (n) T.av = forDay(T.av, n.kickoff);
+  return json(T ? { n: T.n, inj: T.inj, over: T.over, pl: T.pl, av: T.av, who: T.who } : { pl: [], av: [] }, 200, 600);
 }
 async function apiAvail(env, u) {
   const ids = [...new Set((u.searchParams.get('ids') || '').split(',').filter(x => /^\d+$/.test(x)))].slice(0, 20);
@@ -131,11 +145,12 @@ async function apiAvail(env, u) {
   const ms = (await env.DB.prepare('SELECT id, league, home_id, away_id, kickoff FROM matches WHERE completed=0 AND id IN (' + ids.map(lit).join(',') + ')').all()).results || [];
   const need = [...new Set(ms.flatMap(m => [m.home_id + ':' + m.league, m.away_id + ':' + m.league]))];
   const got = {}, now = Date.now();
-  if (need.length) for (const r of (await env.DB.prepare('SELECT k, v, t FROM kv WHERE k IN (' + need.map(x => lit('atk2:' + x)).join(',') + ')').all()).results || []) if (now - r.t < 3 * HOUR) got[r.k.slice(5)] = JSON.parse(r.v);
+  if (need.length) for (const r of (await env.DB.prepare('SELECT k, v, t FROM kv WHERE k IN (' + need.map(x => lit('atk3:' + x)).join(',') + ')').all()).results || []) if (now - r.t < 3 * HOUR) got[r.k.slice(5)] = JSON.parse(r.v);
   const todo = need.filter(x => !got[x]), run = todo.slice(0, 6);
   await Promise.all(run.map(async x => { const i = x.indexOf(':'); got[x] = await attackOf(env, x.slice(0, i), x.slice(i + 1)) || { none: 1 }; }));
   const nx = await nextFor(env, ms);
   const adj = {}, nm = T => (T.av || []).filter(isOut).slice(0, 3).map(x => [x.name, x.why]);
-  for (const m of ms) { const h = got[m.home_id + ':' + m.league], a = got[m.away_id + ':' + m.league]; if (!h || !a) continue; const H = !h.none && nx[m.home_id + ':' + m.league] === m.id, A = !a.none && nx[m.away_id + ':' + m.league] === m.id; adj[m.id] = [H ? availQ(h) : 0, A ? availQ(a) : 0, H ? nm(h) : [], A ? nm(a) : []]; }
+  for (const m of ms) { const h = got[m.home_id + ':' + m.league], a = got[m.away_id + ':' + m.league]; if (!h || !a) continue; for (const T of [h, a]) if (!T.none) T.av = forDay(T.av, m.kickoff);
+    const H = !h.none && nx[m.home_id + ':' + m.league] === m.id, A = !a.none && nx[m.away_id + ':' + m.league] === m.id; adj[m.id] = [H ? availQ(h) : 0, A ? availQ(a) : 0, H ? nm(h) : [], A ? nm(a) : []]; }
   return json({ adj, b: AT_B[0], pending: todo.length - run.length }, 200, todo.length > run.length ? 0 : 300);
 }
