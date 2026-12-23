@@ -380,7 +380,8 @@ async function tick(env) {
   // no ESPN xG hours after the match: use our own estimate until ESPN has one
   if (minute % 2 === 1) { try { await tickXgEst(env, now); } catch (e) { /* next tick */ } }
   // archive news for matches that finished 1.5-6 days ago (ESPN team feeds only reach back about a week)
-  { const S = INJ_SRC[minute % 10 - 6]; if (S) try { await tickInjuries(env, now, S); } catch (e) { /* next try */ } }
+  // injury lists, one per tick and on even minutes only: the odd ones are busy enough to be cut off before they get here
+  { const S = INJ_SRC[[6, 4, 8].indexOf(minute % 10)]; if (S) try { await tickInjuries(env, now, S); } catch (e) { /* next try */ } }
   if (new Date(now).getUTCMinutes() === 41) { try { await tickNews(env, now); } catch (e) { /* next hour */ } }
   // once an hour drop player-table caches nobody has refreshed for a day
   if (new Date(now).getUTCMinutes() === 7) await env.DB.prepare("DELETE FROM kv WHERE (k LIKE 'pl:%' OR k LIKE 'pl2:%' OR k LIKE 'pl3:%' OR k LIKE 'pl4:%' OR k LIKE 'cal:%' OR k LIKE 'rt:%' OR k LIKE 'rt2:%' OR k LIKE 'tr:%' OR k LIKE 'tr2:%' OR k LIKE 'tr3:%' OR k LIKE 'tr4:%' OR k LIKE 'tl1:%' OR k LIKE 'tl2:%' OR k LIKE 'tl3:%' OR k LIKE 'tr5:%' OR k LIKE 'txg:%' OR k LIKE 'rec1:%' OR k LIKE 'sty1:%' OR k LIKE 'cs1:%' OR k LIKE 'cs2:%' OR k LIKE 'vd1:%' OR k LIKE 'vd2:%' OR k LIKE 'atk1:%' OR k LIKE 'atk2:%' OR k LIKE 'atk3:%' OR k LIKE 'atk4:%' OR k LIKE 'role1:%' OR k LIKE 'tac1:%' OR k LIKE 'taca1:%') AND t<?").bind(now - DAY).run();
@@ -1890,7 +1891,11 @@ async function tickInjuries(env, now, S = INJ_SRC[0]) {
     note = 'HTTP ' + r.status;
     if (r.ok) {
       const c = S.read(await r.json(), now.getTime ? now.getTime() : +now);
-      if (c && c.clubs.length === S.clubs) await kvSet(env, S.kv, c); else note = 'unexpected data';
+      if (c && c.clubs.length === S.clubs) {
+        await kvSet(env, S.kv, c);
+        // teams worked out with the previous list would keep it for up to three hours
+        await env.DB.prepare("DELETE FROM kv WHERE k LIKE 'atk4:%'").run();
+      } else note = 'unexpected data';
     }
   } catch (e) { note = String(e && e.message || e).slice(0, 120); }
   await kvSet(env, S.kv + ':try', note);

@@ -77,7 +77,11 @@ async function tickInjuries(env, now, S = INJ_SRC[0]) {
     note = 'HTTP ' + r.status;
     if (r.ok) {
       const c = S.read(await r.json(), now.getTime ? now.getTime() : +now);
-      if (c && c.clubs.length === S.clubs) await kvSet(env, S.kv, c); else note = 'unexpected data';
+      if (c && c.clubs.length === S.clubs) {
+        await kvSet(env, S.kv, c);
+        // teams worked out with the previous list would keep it for up to three hours
+        await env.DB.prepare("DELETE FROM kv WHERE k LIKE 'atk4:%'").run();
+      } else note = 'unexpected data';
     }
   } catch (e) { note = String(e && e.message || e).slice(0, 120); }
   await kvSet(env, S.kv + ':try', note);
