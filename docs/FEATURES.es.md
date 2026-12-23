@@ -54,7 +54,7 @@ Cada pronóstico dice claramente victoria, empate o derrota, y después con cuá
 - **Quién puede faltar**: sanciones calculadas con el registro de tarjetas y las reglas de cada liga, más los titulares que llevan tiempo sin jugar; ya están incluidos en las probabilidades.
 - **Quién está a una amarilla de la sanción.**
 
-Las lesiones de la Premier League vienen de la lista oficial de Fantasy Premier League. Para las demás ligas no hay lista gratuita, así que sus páginas dicen que las lesiones son desconocidas, en lugar de suponer que todos están sanos. Cuando salen las alineaciones se usan las reales. Solo se cuenta el efecto en el ataque.
+Las lesiones de la Premier League vienen de la lista oficial de Fantasy Premier League; las de los 20 clubes de LaLiga y los 36 de la Champions League, del juego fantasy Biwenger. Quien es duda y ya se perdió la última jornada cuenta como baja: esta temporada, en LaLiga, solo el 28 % (23 de 81) jugó la siguiente. Para los demás clubes no hay lista gratuita, así que sus páginas dicen que las lesiones son desconocidas, en lugar de suponer que todos están sanos. Cuando salen las alineaciones se usan las reales. Solo se cuenta el efecto en el ataque.
 
 ## Partidos
 

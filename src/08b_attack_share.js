@@ -69,8 +69,8 @@ function availability(rows, league, all, inj) {
     const e = inj && inj[id];
     if (last && last.rc) x.why = 'red';
     else if (trig) { x.why = 'yellow'; x.n = trig; if (league === 'fra.1') x.soft = 1; }
-    else if (e && e.st === 's' && league === 'eng.1') { x.why = 'ban'; x.back = e.back; }
-    else if (e && e.st !== 's') { x.why = 'inj'; x.what = e.what; x.ch = e.ch; x.back = e.back; if (e.ch >= 50) x.soft = 1; }
+    else if (e && e.st === 's') { x.why = 'ban'; x.back = e.back; }
+    else if (e && e.st !== 's') { x.why = 'inj'; x.what = e.what; x.ch = e.ch; x.back = e.back; if (e.ap) x.ap = e.ap; if (e.so) x.so = 1; if (e.ms) x.ms = 1; if (e.st === 'd' && !e.ms && (e.ch == null || e.ch >= 50)) x.soft = 1; }
     else {
       let miss = 0; while (miss < gs.length && !P.g[gs[gs.length - 1 - miss].id]) miss++;
       const before = gs.slice(0, gs.length - miss), st = before.filter(g => P.g[g.id]?.starter).length;
@@ -110,7 +110,7 @@ async function nextFor(env, ms) {
   return out;
 }
 async function attackOf(env, team, league) {
-  const k = 'atk3:' + team + ':' + league, c0 = await kvGet(env, k, 3 * HOUR);
+  const k = 'atk4:' + team + ':' + league, c0 = await kvGet(env, k, 3 * HOUR);
   if (c0) return c0.none ? null : c0;
   const rows = (await env.DB.prepare('SELECT p.match_id, p.player_id, p.name, p.tname, p.pos, p.starter, p.mins, p.goals, p.assists, p.yc, p.rc, p.league, p.kickoff, x.xg, x.xa, x.kp, x.tib, x.pwa, x.tkw, x.itc FROM pstats p LEFT JOIN px x ON x.player_id=p.player_id AND x.match_id=p.match_id WHERE p.team_id=? AND p.kickoff>=? AND p.mins>0')
     .bind(String(team), iso(Date.UTC(curSeason(), 6, 1))).all()).results || [];
@@ -121,9 +121,9 @@ async function attackOf(env, team, league) {
   const out = attackShare(rows, up);
   if (out) {
     const last = rows.reduce((a, r) => r.kickoff > a.kickoff ? r : a), names = [...new Map(rows.map(r => [r.player_id, r.name]))].map(([id, name]) => ({ id, name }));
-    const inj = injuriesFor(await kvGet(env, 'inj1', INJ_FRESH), last.tname || '', names);
-    if (inj) out.inj = 1;
-    out.av = availability(rows, league, out.all, inj); out.who = teamWho(rows); delete out.all;
+    const inj = injuriesFor(await injuryLists(env), last.tname || '', names, league);
+    if (inj) out.inj = inj.src;
+    out.av = availability(rows, league, out.all, inj && inj.by); out.who = teamWho(rows); delete out.all;
   }
   await kvSet(env, k, out || { none: 1 });
   return out;
@@ -145,7 +145,7 @@ async function apiAvail(env, u) {
   const ms = (await env.DB.prepare('SELECT id, league, home_id, away_id, kickoff FROM matches WHERE completed=0 AND id IN (' + ids.map(lit).join(',') + ')').all()).results || [];
   const need = [...new Set(ms.flatMap(m => [m.home_id + ':' + m.league, m.away_id + ':' + m.league]))];
   const got = {}, now = Date.now();
-  if (need.length) for (const r of (await env.DB.prepare('SELECT k, v, t FROM kv WHERE k IN (' + need.map(x => lit('atk3:' + x)).join(',') + ')').all()).results || []) if (now - r.t < 3 * HOUR) got[r.k.slice(5)] = JSON.parse(r.v);
+  if (need.length) for (const r of (await env.DB.prepare('SELECT k, v, t FROM kv WHERE k IN (' + need.map(x => lit('atk4:' + x)).join(',') + ')').all()).results || []) if (now - r.t < 3 * HOUR) got[r.k.slice(5)] = JSON.parse(r.v);
   const todo = need.filter(x => !got[x]), run = todo.slice(0, 6);
   await Promise.all(run.map(async x => { const i = x.indexOf(':'); got[x] = await attackOf(env, x.slice(0, i), x.slice(i + 1)) || { none: 1 }; }));
   const nx = await nextFor(env, ms);

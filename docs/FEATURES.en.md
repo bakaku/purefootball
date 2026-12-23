@@ -54,7 +54,7 @@ Every forecast names a win, a draw or a loss, followed by how confident it is. T
 - **Who may be missing**: bans worked out from card records and league rules, plus regulars who have not appeared lately, already included in the odds.
 - **Who is one yellow card from a ban.**
 
-Premier League injuries come from the official Fantasy Premier League list. Other leagues have no free injury list, so their pages say injuries are unknown instead of assuming everyone is fit. Announced line-ups are used once they are out. Only the effect on attack is counted.
+Premier League injuries come from the official Fantasy Premier League list; the 20 LaLiga clubs and the 36 Champions League clubs come from the Biwenger fantasy game. Other clubs have no free injury list, so their pages say injuries are unknown instead of assuming everyone is fit. Doubtful players who already missed the last round count as out: in LaLiga this season only 28% of them (23 of 81) played the next round. Announced line-ups are used once they are out. Only the effect on attack is counted.
 
 ## Matches
 
