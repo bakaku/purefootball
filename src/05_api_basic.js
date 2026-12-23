@@ -167,19 +167,28 @@ async function apiPreview(env, id) {
     }
   } catch (e) { /* standings optional */ }
   // win/draw/loss chances from the league strength model (domestic leagues only: cup sides come from different leagues)
-  let prob = null;
+  let prob = null, lam = null, att = null;
   if (!m.completed && !String(m.league).startsWith('uefa.') && leagueOk(m.league)) {
-    try { const f = ((await apiTeamRating(env, m.league)).fix || []).find(x => x[0] === String(m.id)); if (f) prob = { w: f[3], d: f[4], l: +Math.max(0, 1 - f[3] - f[4]).toFixed(3) }; } catch (e) { /* optional */ }
+    try { const R = await apiTeamRating(env, m.league), f = (R.fix || []).find(x => x[0] === String(m.id)); if (f) prob = { w: f[3], d: f[4], l: +Math.max(0, 1 - f[3] - f[4]).toFixed(3) };
+      const h = R.teams.find(t => t.id === m.home_id), a = R.teams.find(t => t.id === m.away_id);
+      if (f && h && a) { att = [h.att, a.att]; lam = [R.home * h.att / a.def, R.away * a.att / h.def]; } } catch (e) { /* optional */ }
   }
   // cups: the UEFA strength model behind the cup simulation (no home edge in the final)
   if (!m.completed && UEFA_KEYS.includes(m.league)) {
     try {
       const C = await apiCupSim(env, m.league), h = C.str[m.home_id], a = C.str[m.away_id];
       if (h && a) { const fin = m.stage === 'final', av = (C.H + C.A) / 2, ph = tmPois((fin ? av : C.H) * h[0] * a[1]), pa = tmPois((fin ? av : C.A) * a[0] * h[1]); let w = 0, d = 0, l = 0;
-        ph.forEach((x, i) => pa.forEach((y, j) => { if (i > j) w += x * y; else if (i === j) d += x * y; else l += x * y; })); const s = w + d + l; prob = { w: +(w / s).toFixed(3), d: +(d / s).toFixed(3), l: +(l / s).toFixed(3), cup: 1 }; }
+        ph.forEach((x, i) => pa.forEach((y, j) => { if (i > j) w += x * y; else if (i === j) d += x * y; else l += x * y; })); const s = w + d + l; prob = { w: +(w / s).toFixed(3), d: +(d / s).toFixed(3), l: +(l / s).toFixed(3), cup: 1 };
+        att = [Math.round(100 * h[0]), Math.round(100 * a[0])]; lam = [(fin ? av : C.H) * h[0] * a[1], (fin ? av : C.A) * a[0] * h[1]]; }
     } catch (e) { /* optional */ }
   }
-  return json({ match: m, home, away, h2h, table, prob }, 200, 300);
+  // who each attack depends on (for the "what if he does not start" part of the page)
+  let atk = null;
+  if (lam) try {
+    const [h, a] = await Promise.all([attackOf(env, m.home_id), attackOf(env, m.away_id)]);
+    if (h || a) atk = { h, a, att, lam: lam.map(x => +x.toFixed(3)), b: AT_B, base: AT_BASE };
+  } catch (e) { /* optional */ }
+  return json({ match: m, home, away, h2h, table, prob, atk }, 200, 300);
 }
 async function apiFollow(env, u) {
   const ids = (u.searchParams.get('teams') || '').split(',').filter(x => /^\d+$/.test(x)).slice(0, 12);

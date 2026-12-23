@@ -213,7 +213,9 @@ async function matchRatings(env, m) {
     const v = matchRating({ ...r, home_id: m.home_id, home_score: m.home_score, away_score: m.away_score }, grp);
     if (v == null) continue;
     out[r.player_id] = v; if (r.hasx) hasx++;
-    if (!motm || v > out[motm] || (v === out[motm] && r.mins > rows.find(x => x.player_id === motm).mins)) motm = r.player_id;
+    // same tie-break as the verdict: goals and assists, then minutes
+    const o = motm && rows.find(x => x.player_id === motm), ga = x => (+x.goals || 0) + (+x.assists || 0);
+    if (!o || v > out[motm] || (v === out[motm] && (ga(r) - ga(o) || r.mins - o.mins || (r.player_id < motm ? 1 : -1)) > 0)) motm = r.player_id;
   }
   return { r: out, motm, full: hasx > 0 };
 }
